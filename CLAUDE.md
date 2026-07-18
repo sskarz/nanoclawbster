@@ -98,6 +98,29 @@ db.prepare('UPDATE registered_groups SET is_admin = 1 WHERE folder = ?').run('yo
 db.prepare('UPDATE registered_groups SET is_admin = 0 WHERE folder = ?').run('old-folder');
 ```
 
+## Clearing a Stuck Session
+
+If an agent keeps hitting an API error (e.g. safety/policy violation) on every message, the offending content is in its conversation context. Three things must be done together:
+
+1. **Kill the running container** — the service restart does NOT kill Docker containers; they become orphans and keep the poisoned context in memory, recreating the JSONL with the same session ID even after you delete it.
+2. **Delete the session JSONL** from `.claude/projects/`.
+3. **Clear the DB session row** so the host doesn't try to resume the old session ID.
+
+```bash
+# 1. Kill any running container for the group
+docker kill $(docker ps --filter name=nanoclawbster-main --format '{{.Names}}') 2>/dev/null || true
+
+# 2. Delete the session JSONL (replace SESSION_ID with actual ID from DB)
+SESSION_ID=$(sqlite3 store/messages.db "SELECT session_id FROM sessions WHERE group_folder = 'main';")
+rm -f "data/sessions/main/.claude/projects/-workspace-group/${SESSION_ID}.jsonl"
+rm -rf "data/sessions/main/.claude/projects/-workspace-group/${SESSION_ID}"
+
+# 3. Clear the DB session
+sqlite3 store/messages.db "DELETE FROM sessions WHERE group_folder = 'main';"
+```
+
+Replace `'main'` with the relevant group folder name. No service restart needed after this — the next @mention spawns a fresh container with a clean session.
+
 ## Container Build Cache
 
 The container buildkit caches the build context aggressively. `--no-cache` alone does NOT invalidate COPY steps — the builder's volume retains stale files. To force a truly clean rebuild, prune the builder then re-run `./container/build.sh`.

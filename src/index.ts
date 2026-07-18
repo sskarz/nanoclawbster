@@ -214,12 +214,34 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   ]).catch(() => {});
 
   // Keep the typing indicator alive every 8s — Discord clears it after ~10s.
-  // Cleared in the finally block so it always stops, even on errors.
+  // Stopped as soon as the agent reports success/error, not when the container
+  // exits — the container can stay idle for IDLE_TIMEOUT (30min) after the
+  // response is sent, and the user shouldn't see typing during that idle wait.
   const typingInterval = channel.setTyping
     ? setInterval(() => {
         channel.setTyping!(chatJid, true).catch(() => {});
       }, 8000)
     : null;
+
+  let typingStopped = false;
+  const stopTyping = () => {
+    if (typingStopped) return;
+    typingStopped = true;
+    if (typingInterval) clearInterval(typingInterval);
+    channel.setTyping?.(chatJid, false).catch(() => {});
+  };
+
+  // Piped-message intervals can be created after the new-container interval
+  // has already been stopped (e.g. a follow-up message arrives while the
+  // container is idle), so clear them per-event rather than folding into
+  // the idempotent stopTyping helper above.
+  const clearPipedInterval = () => {
+    const piped = pipedTypingIntervals.get(chatJid);
+    if (piped) {
+      clearInterval(piped);
+      pipedTypingIntervals.delete(chatJid);
+    }
+  };
 
   let hadError = false;
   let outputSentToUser = false;
@@ -246,12 +268,8 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       }
 
       if (result.status === 'success') {
-        // Clear any piped-message typing interval — agent is done
-        const pipedInterval = pipedTypingIntervals.get(chatJid);
-        if (pipedInterval) {
-          clearInterval(pipedInterval);
-          pipedTypingIntervals.delete(chatJid);
-        }
+        stopTyping();
+        clearPipedInterval();
         if (isSystemOnlyBatch) {
           // Close container promptly — no user to wait for
           setTimeout(() => queue.closeStdin(chatJid), 10_000);
@@ -261,24 +279,17 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       }
 
       if (result.status === 'error') {
-        // Clear any piped-message typing interval on error too
-        const pipedInterval = pipedTypingIntervals.get(chatJid);
-        if (pipedInterval) {
-          clearInterval(pipedInterval);
-          pipedTypingIntervals.delete(chatJid);
-        }
+        stopTyping();
+        clearPipedInterval();
         hadError = true;
       }
     });
   } finally {
-    // Always clear the interval — stops typing indicator immediately after response (or on error)
-    if (typingInterval) clearInterval(typingInterval);
+    // Safety net — if the agent exited without a terminal status, still stop.
+    stopTyping();
+    clearPipedInterval();
   }
 
-  await Promise.race([
-    channel.setTyping?.(chatJid, false),
-    new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-  ]).catch(() => {});
   if (idleTimer) clearTimeout(idleTimer);
 
   if (output! === 'error' || hadError) {
@@ -384,10 +395,12 @@ async function runAgent(
     new Set(Object.keys(registeredGroups)),
   );
 
-  // Wrap onOutput to track session ID from streamed results
+  // Wrap onOutput to track session ID from streamed results.
+  // Only persist on success — a failed resume echoes back the same (poisoned)
+  // session ID, and persisting it would re-poison a session that's mid-cleanup.
   const wrappedOnOutput = onOutput
     ? async (output: ContainerOutput) => {
-        if (output.newSessionId) {
+        if (output.status === 'success' && output.newSessionId) {
           sessions[group.folder] = output.newSessionId;
           setSession(group.folder, output.newSessionId);
         }
@@ -410,7 +423,8 @@ async function runAgent(
       wrappedOnOutput,
     );
 
-    if (output.newSessionId) {
+    // Only persist on success — see comment on wrappedOnOutput above.
+    if (output.status === 'success' && output.newSessionId) {
       sessions[group.folder] = output.newSessionId;
       setSession(group.folder, output.newSessionId);
     }
