@@ -3,6 +3,9 @@
  * integration lets it perceive and do, plus its learned memory. Rebuilt for
  * every query so newly remembered facts show up in the next turn.
  */
+import fs from 'fs';
+import path from 'path';
+
 import type { AgentDefinition } from '@anthropic-ai/claude-agent-sdk';
 
 import { MEMORY_FILE, renderForPrompt } from './memory-store.js';
@@ -70,8 +73,66 @@ export function buildMemoryPrompt(file = MEMORY_FILE): string {
   return `
 ## Learned memory (${file})
 
+This is only part of what you know: your notes and full conversation history are listed in the next section. Before telling someone you don't know who they are or what happened, check those (Read the notes, Grep the conversations/ archive).
+
 ${renderForPrompt(file)}
 `;
+}
+
+const GROUP_DIR = '/workspace/group';
+const NOTE_INLINE_MAX = 4_000;
+const NOTES_INLINE_BUDGET = 10_000;
+const SKIP_NOTES = new Set(['CLAUDE.md', 'learned-memory.md']);
+
+/**
+ * Index of the group's own notes (top-level *.md files) and conversation
+ * archives. Small notes are inlined so a fresh session starts with them;
+ * larger ones are listed by path. Empty string when there is nothing.
+ */
+export function buildNotesPrompt(groupDir = GROUP_DIR): string {
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync(groupDir).filter((f) => f.endsWith('.md') && !SKIP_NOTES.has(f)).sort();
+  } catch {
+    return '';
+  }
+  const inlined: string[] = [];
+  const listed: string[] = [];
+  let used = 0;
+  for (const name of entries) {
+    const full = path.join(groupDir, name);
+    let text: string;
+    try {
+      if (!fs.statSync(full).isFile()) continue;
+      text = fs.readFileSync(full, 'utf-8').trim();
+    } catch {
+      continue;
+    }
+    if (text.length <= NOTE_INLINE_MAX && used + text.length <= NOTES_INLINE_BUDGET) {
+      inlined.push(`### ${name}\n\n${text}`);
+      used += text.length;
+    } else {
+      listed.push(`- ${full} (${Math.round(text.length / 1024)} KB — Read it when relevant)`);
+    }
+  }
+
+  let archives: string[] = [];
+  try {
+    archives = fs.readdirSync(path.join(groupDir, 'conversations')).filter((f) => f.endsWith('.md')).sort();
+  } catch {
+    /* no archive dir */
+  }
+  if (inlined.length === 0 && listed.length === 0 && archives.length === 0) return '';
+
+  const parts = [`## Your notes and history (${groupDir})`];
+  if (archives.length > 0) {
+    parts.push(
+      `Conversation archive: ${archives.length} files in ${groupDir}/conversations/ (oldest ${archives[0]}, newest ${archives[archives.length - 1]}). Grep it for names, events and past discussions.`,
+    );
+  }
+  if (listed.length > 0) parts.push(`Other notes:\n${listed.join('\n')}`);
+  if (inlined.length > 0) parts.push(inlined.join('\n\n'));
+  return parts.join('\n\n');
 }
 
 /** Full system-prompt append: global instructions (if any) + capabilities + memory. */
@@ -79,11 +140,13 @@ export function buildSystemPromptAppend(opts: {
   globalClaudeMd?: string;
   isScheduledTask: boolean;
   memoryFile?: string;
+  groupDir?: string;
 }): string {
   return [
     opts.globalClaudeMd?.trim(),
     buildCapabilitiesPrompt({ isScheduledTask: opts.isScheduledTask }).trim(),
     buildMemoryPrompt(opts.memoryFile).trim(),
+    buildNotesPrompt(opts.groupDir).trim(),
   ]
     .filter(Boolean)
     .join('\n\n');
