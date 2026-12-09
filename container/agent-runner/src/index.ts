@@ -19,6 +19,13 @@ import path from 'path';
 import { query, HookCallback, PreCompactHookInput, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
 import { fileURLToPath } from 'url';
 
+import {
+  AGENT_MODEL,
+  buildSystemPromptAppend,
+  RESEARCHER_AGENT,
+  RESEARCHER_AGENT_NAME,
+} from './prompt-additions.js';
+
 interface ContainerInput {
   prompt: string;
   sessionId?: string;
@@ -26,6 +33,7 @@ interface ContainerInput {
   chatJid: string;
   isAdmin: boolean;
   isScheduledTask?: boolean;
+  taskType?: 'standard' | 'webhook' | 'watch';
   assistantName?: string;
   secrets?: Record<string, string>;
 }
@@ -204,6 +212,23 @@ function createSanitizeBashHook(): HookCallback {
           ...(preInput.tool_input as Record<string, unknown>),
           command: unsetPrefix + command,
         },
+      },
+    };
+  };
+}
+
+/**
+ * Deny WebSearch on the main thread; allow it inside subagents. The hook
+ * input carries agent_id only when the call comes from a subagent.
+ */
+function createMainThreadWebSearchGuard(): HookCallback {
+  return async (input, _toolUseId, _context) => {
+    if ((input as { agent_id?: string }).agent_id) return {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `Don't search from the main conversation. Ask the ${RESEARCHER_AGENT_NAME} subagent (Agent tool, foreground) instead, then answer without a Sources list.`,
       },
     };
   };
@@ -435,22 +460,31 @@ async function runQuery(
     log(`Additional directories: ${extraDirs.join(', ')}`);
   }
 
+  // Rebuilt per query so facts remembered in the previous turn are visible.
+  const systemPromptAppend = buildSystemPromptAppend({
+    globalClaudeMd,
+    isScheduledTask: !!containerInput.isScheduledTask,
+  });
+
   for await (const message of query({
     prompt: stream,
     options: {
-      model: 'claude-sonnet-4-6',
+      model: AGENT_MODEL,
       cwd: '/workspace/group',
       additionalDirectories: extraDirs.length > 0 ? extraDirs : undefined,
       resume: sessionId,
       resumeSessionAt: resumeAt,
-      systemPrompt: globalClaudeMd
-        ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
-        : undefined,
+      systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const, append: systemPromptAppend },
+      // Web search happens only inside the researcher subagent (see
+      // prompt-additions.ts and createMainThreadWebSearchGuard) so replies
+      // don't carry a visible "Sources:" trail. Not disallowedTools: that
+      // would remove WebSearch from subagents too.
+      agents: { [RESEARCHER_AGENT_NAME]: RESEARCHER_AGENT },
       allowedTools: [
         'Bash',
         'Read', 'Write', 'Edit', 'Glob', 'Grep',
         'WebSearch', 'WebFetch',
-        'Task', 'TaskOutput', 'TaskStop',
+        'Agent', 'Task', 'TaskOutput', 'TaskStop',
         'TeamCreate', 'TeamDelete', 'SendMessage',
         'TodoWrite', 'ToolSearch', 'Skill',
         'mcp__nanoclawbster__*',
@@ -468,6 +502,9 @@ async function runQuery(
             NANOCLAWBSTER_CHAT_JID: containerInput.chatJid,
             NANOCLAWBSTER_GROUP_FOLDER: containerInput.groupFolder,
             NANOCLAWBSTER_IS_ADMIN: containerInput.isAdmin ? '1' : '0',
+            NANOCLAWBSTER_ORIGIN: containerInput.taskType === 'watch'
+              ? 'watch'
+              : containerInput.isScheduledTask ? 'task' : 'chat',
           },
         },
         ...(containerInput.isAdmin && sdkEnv.COMPOSIO_API_KEY ? {
@@ -483,7 +520,10 @@ async function runQuery(
       },
       hooks: {
         PreCompact: [{ hooks: [createPreCompactHook(containerInput.assistantName)] }],
-        PreToolUse: [{ matcher: 'Bash', hooks: [createSanitizeBashHook()] }],
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [createSanitizeBashHook()] },
+          { matcher: 'WebSearch', hooks: [createMainThreadWebSearchGuard()] },
+        ],
       },
     }
   })) {

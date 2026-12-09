@@ -23,6 +23,7 @@ import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { logger } from './logger.js';
 import { RegisteredGroup, ScheduledTask } from './types.js';
+import { buildWatchPrompt, isExpired } from './watch.js';
 
 export interface SchedulerDependencies {
   registeredGroups: () => Record<string, RegisteredGroup>;
@@ -100,6 +101,8 @@ async function runTask(
       schedule_value: t.schedule_value,
       status: t.status,
       next_run: t.next_run,
+      task_type: t.task_type,
+      expires_at: t.expires_at ?? null,
     })),
   );
 
@@ -154,12 +157,13 @@ async function runTask(
     const output = await runContainerAgent(
       group,
       {
-        prompt: task.prompt,
+        prompt: task.task_type === 'watch' ? buildWatchPrompt(task) : task.prompt,
         sessionId,
         groupFolder: task.group_folder,
         chatJid: task.chat_jid,
         isAdmin,
         isScheduledTask: true,
+        taskType: task.task_type,
         assistantName: ASSISTANT_NAME,
       },
       (proc, containerName) => deps.onProcess(task.chat_jid, proc, containerName, task.group_folder),
@@ -284,6 +288,13 @@ export function startSchedulerLoop(deps: SchedulerDependencies): void {
         // Re-check task status in case it was paused/cancelled
         const currentTask = getTaskById(task.id);
         if (!currentTask || currentTask.status !== 'active') {
+          continue;
+        }
+
+        // Self-expiring tasks (watches) retire once past expires_at.
+        if (isExpired(currentTask)) {
+          updateTask(currentTask.id, { status: 'completed', next_run: null });
+          logger.info({ taskId: currentTask.id }, 'Task expired, marked completed');
           continue;
         }
 

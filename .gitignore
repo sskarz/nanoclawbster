@@ -36,3 +36,6 @@ nanoclaw.log
 .nanoclawbster/
 
 agents-sdk-docs
+
+# Python bytecode (scripts/media_tools.py)
+__pycache__/

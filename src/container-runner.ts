@@ -33,6 +33,8 @@ export interface ContainerInput {
   chatJid: string;
   isAdmin: boolean;
   isScheduledTask?: boolean;
+  /** 'watch' for proactive check-ins; lets the MCP server tag outgoing messages. */
+  taskType?: 'standard' | 'webhook' | 'watch';
   assistantName?: string;
   secrets?: Record<string, string>;
 }
@@ -697,6 +699,8 @@ export function writeTasksSnapshot(
     schedule_value: string;
     status: string;
     next_run: string | null;
+    task_type?: string;
+    expires_at?: string | null;
   }>,
 ): void {
   // Write filtered tasks to the group's IPC directory

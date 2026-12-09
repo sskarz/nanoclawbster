@@ -48,7 +48,7 @@ import {
 import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher, tryAnswerPendingQuestion } from './ipc.js';
-import { findChannel, formatMessages, formatOutbound } from './router.js';
+import { actionableMessages, findChannel, formatMessages, formatOutbound } from './router.js';
 import { startSchedulerLoop } from './task-scheduler.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
@@ -163,11 +163,14 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
   const missedMessages = getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME);
 
-  if (missedMessages.length === 0) return true;
+  // Context-only events (reactions, proactive posts) ride along as context
+  // but never start a run on their own.
+  const actionable = actionableMessages(missedMessages);
+  if (actionable.length === 0) return true;
 
   // System-only batches (e.g. webhook events) — suppress agent text output.
   // Agent must use send_message IPC tool for deliberate notifications.
-  const isSystemOnlyBatch = missedMessages.every(m => m.sender.startsWith('system:'));
+  const isSystemOnlyBatch = actionable.every(m => m.sender.startsWith('system:'));
 
   // Check trigger requirement:
   // - Non-admin groups require a trigger by default (unless requiresTrigger is explicitly false)
@@ -175,7 +178,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   const needsTrigger = group.requiresTrigger === true ||
     (!isAdminGroup && group.requiresTrigger !== false);
   if (needsTrigger) {
-    const hasTrigger = missedMessages.some((m) =>
+    const hasTrigger = actionable.some((m) =>
       TRIGGER_PATTERN.test(m.content.trim()),
     );
     if (!hasTrigger) return true;
@@ -380,6 +383,8 @@ async function runAgent(
       schedule_value: t.schedule_value,
       status: t.status,
       next_run: t.next_run,
+      task_type: t.task_type,
+      expires_at: t.expires_at ?? null,
     })),
   );
 
@@ -489,7 +494,12 @@ async function startMessageLoop(): Promise<void> {
           // Check if there's a pending ask_user question for this chat.
           // If so, the latest user message is the answer — route it to the
           // waiting container and skip the normal agent flow.
-          const latestUserMessage = groupMessages
+          const actionableNew = actionableMessages(groupMessages);
+          // Only reactions / proactive-post records arrived: keep them as
+          // context for the next real message, don't wake the agent.
+          if (actionableNew.length === 0) continue;
+
+          const latestUserMessage = actionableNew
             .filter(m => !m.is_from_me && !m.is_bot_message)
             .at(-1);
           if (latestUserMessage && tryAnswerPendingQuestion(chatJid, latestUserMessage.content)) {
@@ -509,7 +519,7 @@ async function startMessageLoop(): Promise<void> {
           // Non-trigger messages accumulate in DB and get pulled as
           // context when a trigger eventually arrives.
           if (needsTrigger) {
-            const hasTrigger = groupMessages.some((m) =>
+            const hasTrigger = actionableNew.some((m) =>
               TRIGGER_PATTERN.test(m.content.trim()),
             );
             if (!hasTrigger) continue;
@@ -568,7 +578,9 @@ async function startMessageLoop(): Promise<void> {
 function recoverPendingMessages(): void {
   for (const [chatJid, group] of Object.entries(registeredGroups)) {
     const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
-    const pending = getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME);
+    const pending = actionableMessages(
+      getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME),
+    );
     if (pending.length > 0) {
       logger.info(
         { group: group.name, pendingCount: pending.length },
@@ -696,6 +708,19 @@ async function main(): Promise<void> {
     registerGroup,
     getAvailableGroups,
     writeGroupsSnapshot,
+    recordProactivePost: (chatJid, text, origin) => {
+      storeMessage({
+        id: `proactive-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        chat_jid: chatJid,
+        sender: 'system:proactive',
+        sender_name: `${ASSISTANT_NAME} (you)`,
+        content: `[You posted this on your own from a ${origin === 'watch' ? 'proactive check-in' : 'scheduled task'}] ${text}`,
+        timestamp: new Date().toISOString(),
+        is_from_me: false,
+        is_bot_message: false,
+        is_context_only: true,
+      });
+    },
   });
 
   // Start webhook server for proactive event notifications (Composio and/or RetellAI)

@@ -21,6 +21,11 @@ export function formatMessages(messages: NewMessage[]): string {
   return `<messages>\n${lines.join('\n')}\n</messages>`;
 }
 
+/** Messages that may wake the agent (everything except context-only events). */
+export function actionableMessages(messages: NewMessage[]): NewMessage[] {
+  return messages.filter((m) => !m.is_context_only);
+}
+
 export function stripInternalTags(text: string): string {
   return text.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
 }

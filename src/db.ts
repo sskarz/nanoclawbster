@@ -104,6 +104,22 @@ function createSchema(database: Database.Database): void {
     /* column already exists */
   }
 
+  // Add is_context_only column (reactions / proactive posts — never trigger the agent)
+  try {
+    database.exec(
+      `ALTER TABLE messages ADD COLUMN is_context_only INTEGER DEFAULT 0`,
+    );
+  } catch {
+    /* column already exists */
+  }
+
+  // Add expires_at column for self-expiring tasks (proactive watches)
+  try {
+    database.exec(`ALTER TABLE scheduled_tasks ADD COLUMN expires_at TEXT`);
+  } catch {
+    /* column already exists */
+  }
+
   // Add channel and is_group columns if they don't exist (migration for existing DBs)
   try {
     database.exec(
@@ -219,7 +235,7 @@ export function getAllChats(): ChatInfo[] {
  */
 export function storeMessage(msg: NewMessage): void {
   db.prepare(
-    `INSERT OR REPLACE INTO messages (id, chat_jid, sender, sender_name, content, timestamp, is_from_me, is_bot_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO messages (id, chat_jid, sender, sender_name, content, timestamp, is_from_me, is_bot_message, is_context_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     msg.id,
     msg.chat_jid,
@@ -229,6 +245,7 @@ export function storeMessage(msg: NewMessage): void {
     msg.timestamp,
     msg.is_from_me ? 1 : 0,
     msg.is_bot_message ? 1 : 0,
+    msg.is_context_only ? 1 : 0,
   );
 }
 
@@ -244,19 +261,9 @@ export function storeMessageDirect(msg: {
   timestamp: string;
   is_from_me: boolean;
   is_bot_message?: boolean;
+  is_context_only?: boolean;
 }): void {
-  db.prepare(
-    `INSERT OR REPLACE INTO messages (id, chat_jid, sender, sender_name, content, timestamp, is_from_me, is_bot_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    msg.id,
-    msg.chat_jid,
-    msg.sender,
-    msg.sender_name,
-    msg.content,
-    msg.timestamp,
-    msg.is_from_me ? 1 : 0,
-    msg.is_bot_message ? 1 : 0,
-  );
+  storeMessage(msg);
 }
 
 export function getNewMessages(
@@ -270,7 +277,8 @@ export function getNewMessages(
   // Filter bot messages using both the is_bot_message flag AND the content
   // prefix as a backstop for messages written before the migration ran.
   const sql = `
-    SELECT id, chat_jid, sender, sender_name, content, timestamp
+    SELECT id, chat_jid, sender, sender_name, content, timestamp,
+      is_context_only = 1 AS is_context_only
     FROM messages
     WHERE timestamp > ? AND chat_jid IN (${placeholders})
       AND is_bot_message = 0 AND content NOT LIKE ?
@@ -278,9 +286,9 @@ export function getNewMessages(
     ORDER BY timestamp
   `;
 
-  const rows = db
-    .prepare(sql)
-    .all(lastTimestamp, ...jids, `${botPrefix}:%`) as NewMessage[];
+  const rows = normalizeRows(
+    db.prepare(sql).all(lastTimestamp, ...jids, `${botPrefix}:%`),
+  );
 
   let newTimestamp = lastTimestamp;
   for (const row of rows) {
@@ -298,16 +306,23 @@ export function getMessagesSince(
   // Filter bot messages using both the is_bot_message flag AND the content
   // prefix as a backstop for messages written before the migration ran.
   const sql = `
-    SELECT id, chat_jid, sender, sender_name, content, timestamp
+    SELECT id, chat_jid, sender, sender_name, content, timestamp,
+      is_context_only = 1 AS is_context_only
     FROM messages
     WHERE chat_jid = ? AND timestamp > ?
       AND is_bot_message = 0 AND content NOT LIKE ?
       AND content != '' AND content IS NOT NULL
     ORDER BY timestamp
   `;
-  return db
-    .prepare(sql)
-    .all(chatJid, sinceTimestamp, `${botPrefix}:%`) as NewMessage[];
+  return normalizeRows(
+    db.prepare(sql).all(chatJid, sinceTimestamp, `${botPrefix}:%`),
+  );
+}
+
+function normalizeRows(rows: unknown[]): NewMessage[] {
+  return (rows as Array<Omit<NewMessage, 'is_context_only'> & { is_context_only: number }>).map(
+    (r) => ({ ...r, is_context_only: r.is_context_only === 1 }),
+  );
 }
 
 export function createTask(
@@ -315,8 +330,8 @@ export function createTask(
 ): void {
   db.prepare(
     `
-    INSERT INTO scheduled_tasks (id, group_folder, chat_jid, prompt, schedule_type, schedule_value, context_mode, task_type, next_run, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO scheduled_tasks (id, group_folder, chat_jid, prompt, schedule_type, schedule_value, context_mode, task_type, next_run, status, created_at, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `,
   ).run(
     task.id,
@@ -330,6 +345,7 @@ export function createTask(
     task.next_run,
     task.status,
     task.created_at,
+    task.expires_at ?? null,
   );
 }
 

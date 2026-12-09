@@ -52,6 +52,12 @@ export interface NewMessage {
   timestamp: string;
   is_from_me?: boolean;
   is_bot_message?: boolean;
+  /**
+   * Context-only events (emoji reactions, the bot's own proactive posts) are
+   * shown to the agent alongside real messages but never wake it up, never
+   * count as a trigger, and never answer a pending ask_user question.
+   */
+  is_context_only?: boolean;
 }
 
 export interface ScheduledTask {
@@ -62,8 +68,15 @@ export interface ScheduledTask {
   schedule_type: 'cron' | 'interval' | 'once';
   schedule_value: string;
   context_mode: 'group' | 'isolated';
-  /** Task type — controls host output behaviour. 'webhook' suppresses plain text output; only send_message tool calls go through. */
-  task_type?: 'standard' | 'webhook';
+  /**
+   * Task type — controls host behaviour. All task text output is suppressed;
+   * only send_message tool calls reach the chat. 'watch' tasks are proactive
+   * check-ins: the prompt is wrapped with watch rules at run time and their
+   * messages are rate-limited per group.
+   */
+  task_type?: 'standard' | 'webhook' | 'watch';
+  /** ISO timestamp after which the task is retired automatically (watches). */
+  expires_at?: string | null;
   next_run: string | null;
   last_run: string | null;
   last_result: string | null;

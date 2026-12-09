@@ -9,11 +9,15 @@ import {
   TIMEZONE,
 } from './config.js';
 import { AvailableGroup } from './container-runner.js';
-import { createTask, deleteTask, getTaskById, isAdminGroupFolder, updateTask } from './db.js';
+import { createTask, deleteTask, getAllTasks, getTaskById, isAdminGroupFolder, updateTask } from './db.js';
 import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { formatOutbound } from './router.js';
 import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
+import { WATCH_MAX_ACTIVE_PER_GROUP } from './config.js';
+import { ProactiveRateLimiter, validateWatchSchedule } from './watch.js';
+
+const watchRateLimiter = new ProactiveRateLimiter();
 
 /** Find the JID for a source group folder from the registered groups map. */
 function findJidForFolder(
@@ -33,6 +37,37 @@ function writeRestartFlag(groupFolder: string): void {
   }
 }
 
+/**
+ * Parse a naive local timestamp ("2026-02-01T15:30:00", no zone) as TIMEZONE
+ * (PST/PDT) rather than the host's system timezone. Returns ISO UTC or null.
+ */
+export function parseLocalTimestamp(value: string): string | null {
+  // Treat the value as UTC first, then shift by the TZ offset at that moment.
+  const sv = value.replace(/Z$/i, '');
+  const naiveUtc = new Date(sv + 'Z');
+  if (isNaN(naiveUtc.getTime())) return null;
+  try {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: TIMEZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const parts = formatter.formatToParts(naiveUtc);
+    const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+    const hour = p.hour === '24' ? '00' : p.hour;
+    const localFromUtc = new Date(`${p.year}-${p.month}-${p.day}T${hour}:${p.minute}:${p.second}Z`);
+    const offsetMs = naiveUtc.getTime() - localFromUtc.getTime();
+    return new Date(naiveUtc.getTime() + offsetMs).toISOString();
+  } catch {
+    return null;
+  }
+}
+
 export interface IpcDeps {
   sendMessage: (jid: string, text: string, files?: string[]) => Promise<void>;
   registeredGroups: () => Record<string, RegisteredGroup>;
@@ -44,6 +79,12 @@ export interface IpcDeps {
     availableGroups: AvailableGroup[],
     registeredJids: Set<string>,
   ) => void;
+  /**
+   * Record a message the bot posted from a scheduled task / watch into the
+   * chat history (as context-only), so the conversational session knows what
+   * it proactively said when people reply to it.
+   */
+  recordProactivePost?: (chatJid: string, text: string, origin: 'task' | 'watch') => void;
 }
 
 let ipcWatcherRunning = false;
@@ -129,53 +170,7 @@ export function startIpcWatcher(deps: IpcDeps): void {
             const filePath = path.join(messagesDir, file);
             try {
               const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-              if ((data.type === 'message' || data.type === 'question') && data.chatJid && data.text) {
-                // Authorization: verify this group can send to this chatJid
-                const targetGroup = registeredGroups[data.chatJid];
-                if (
-                  isAdmin ||
-                  (targetGroup && targetGroup.folder === sourceGroup)
-                ) {
-                  // Resolve file attachment paths (security: no path traversal)
-                  const attachmentsDir = path.join(ipcBaseDir, sourceGroup, 'attachments');
-                  const resolvedFiles = (Array.isArray(data.files) ? data.files : [])
-                    .filter((f: unknown) => typeof f === 'string' && path.basename(f as string) === f)
-                    .map((f: string) => path.join(attachmentsDir, f))
-                    .filter((p: string) => fs.existsSync(p));
-
-                  const text = formatOutbound(data.text);
-                  if (!text && (!resolvedFiles.length)) break; // nothing left after stripping <internal> tags
-                  await deps.sendMessage(data.chatJid, text, resolvedFiles.length ? resolvedFiles : undefined);
-                  logger.info(
-                    { chatJid: data.chatJid, sourceGroup, attachments: resolvedFiles.length, msgType: data.type },
-                    'IPC message sent',
-                  );
-
-                  // If this is a question, register it as pending so the next user
-                  // reply in this chat gets routed back to the container.
-                  if (data.type === 'question' && data.requestId) {
-                    pendingQuestions.set(data.chatJid, {
-                      requestId: data.requestId,
-                      chatJid: data.chatJid,
-                      groupFolder: sourceGroup,
-                    });
-                    logger.info(
-                      { chatJid: data.chatJid, requestId: data.requestId },
-                      'Pending question registered',
-                    );
-                  }
-
-                  // Clean up attachment files after send
-                  for (const p of resolvedFiles) {
-                    try { fs.unlinkSync(p); } catch { /* best-effort */ }
-                  }
-                } else {
-                  logger.warn(
-                    { chatJid: data.chatJid, sourceGroup },
-                    'Unauthorized IPC message attempt blocked',
-                  );
-                }
-              }
+              await processMessageIpc(data, sourceGroup, isAdmin, ipcBaseDir, deps);
               fs.unlinkSync(filePath);
             } catch (err) {
               logger.error(
@@ -239,6 +234,89 @@ export function startIpcWatcher(deps: IpcDeps): void {
   logger.info('IPC watcher started (per-group namespaces)');
 }
 
+/**
+ * Handle one outbound message/question written by a container. Exported for
+ * tests; the IPC watcher calls it for each file in a group's messages/ dir.
+ */
+export async function processMessageIpc(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  data: any,
+  sourceGroup: string,
+  isAdmin: boolean,
+  ipcBaseDir: string,
+  deps: IpcDeps,
+): Promise<void> {
+  const registeredGroups = deps.registeredGroups();
+  const hasFiles = Array.isArray(data.files) && data.files.length > 0;
+  if (
+    (data.type === 'message' || data.type === 'question') &&
+    data.chatJid &&
+    (data.text || hasFiles) // image-only posts (send_image without caption) have empty text
+  ) {
+    // Authorization: verify this group can send to this chatJid
+    const targetGroup = registeredGroups[data.chatJid];
+    if (
+      isAdmin ||
+      (targetGroup && targetGroup.folder === sourceGroup)
+    ) {
+      // Resolve file attachment paths (security: no path traversal)
+      const attachmentsDir = path.join(ipcBaseDir, sourceGroup, 'attachments');
+      const resolvedFiles = (Array.isArray(data.files) ? data.files : [])
+        .filter((f: unknown) => typeof f === 'string' && path.basename(f as string) === f)
+        .map((f: string) => path.join(attachmentsDir, f))
+        .filter((p: string) => fs.existsSync(p));
+
+      const text = formatOutbound(typeof data.text === 'string' ? data.text : '');
+      const origin = data.origin === 'watch' || data.origin === 'task' ? data.origin : 'chat';
+      if (!text && !resolvedFiles.length) {
+        // Nothing left after stripping <internal> tags — drop it.
+        // (Must still fall through to the unlink below.)
+      } else if (origin === 'watch' && !watchRateLimiter.tryConsume(data.chatJid)) {
+        logger.warn(
+          { chatJid: data.chatJid, sourceGroup },
+          'Proactive watch message dropped: daily limit reached',
+        );
+      } else {
+        await deps.sendMessage(data.chatJid, text, resolvedFiles.length ? resolvedFiles : undefined);
+        if (origin !== 'chat' && deps.recordProactivePost) {
+          deps.recordProactivePost(
+            data.chatJid,
+            text || `[sent ${resolvedFiles.length} file(s)]`,
+            origin,
+          );
+        }
+        logger.info(
+          { chatJid: data.chatJid, sourceGroup, attachments: resolvedFiles.length, msgType: data.type },
+          'IPC message sent',
+        );
+
+        // If this is a question, register it as pending so the next user
+        // reply in this chat gets routed back to the container.
+        if (data.type === 'question' && data.requestId) {
+          pendingQuestions.set(data.chatJid, {
+            requestId: data.requestId,
+            chatJid: data.chatJid,
+            groupFolder: sourceGroup,
+          });
+          logger.info(
+            { chatJid: data.chatJid, requestId: data.requestId },
+            'Pending question registered',
+          );
+        }
+      }
+      // Clean up attachment files after send
+      for (const p of resolvedFiles) {
+        try { fs.unlinkSync(p); } catch { /* best-effort */ }
+      }
+    } else {
+      logger.warn(
+        { chatJid: data.chatJid, sourceGroup },
+        'Unauthorized IPC message attempt blocked',
+      );
+    }
+  }
+}
+
 export async function processTaskIpc(
   data: {
     type: string;
@@ -265,6 +343,9 @@ export async function processTaskIpc(
     // For webhook_event
     triggerName?: string;
     webhookPayload?: unknown;
+    // For schedule_task with task_type 'watch'
+    task_type?: string;
+    expires_at?: string;
   },
   sourceGroup: string, // Verified identity from IPC directory
   isAdmin: boolean, // Verified from directory path
@@ -304,6 +385,30 @@ export async function processTaskIpc(
         }
 
         const scheduleType = data.schedule_type as 'cron' | 'interval' | 'once';
+        const isWatch = data.task_type === 'watch';
+
+        if (isWatch) {
+          const scheduleError = validateWatchSchedule(scheduleType, data.schedule_value);
+          if (scheduleError) {
+            logger.warn({ sourceGroup, scheduleError }, 'Rejected watch: bad schedule');
+            break;
+          }
+          const activeWatches = getAllTasks().filter(
+            (t) => t.group_folder === targetFolder && t.task_type === 'watch' && t.status === 'active',
+          ).length;
+          if (activeWatches >= WATCH_MAX_ACTIVE_PER_GROUP) {
+            logger.warn({ sourceGroup, activeWatches }, 'Rejected watch: too many active watches');
+            break;
+          }
+        }
+
+        let expiresAt: string | null = null;
+        if (data.expires_at) {
+          expiresAt = parseLocalTimestamp(data.expires_at);
+          if (!expiresAt) {
+            logger.warn({ expiresAt: data.expires_at }, 'Invalid expires_at, ignoring');
+          }
+        }
 
         let nextRun: string | null = null;
         if (scheduleType === 'cron') {
@@ -330,48 +435,22 @@ export async function processTaskIpc(
           }
           nextRun = new Date(Date.now() + ms).toISOString();
         } else if (scheduleType === 'once') {
-          // Parse the naive local timestamp as TIMEZONE (PST/PDT) rather than
-          // the host server's system timezone, which may differ from users' timezone.
-          // Strategy: treat the value as UTC first, then shift by the TZ offset at
-          // that approximate moment using Intl.DateTimeFormat.
-          const sv = data.schedule_value.replace(/Z$/i, '');
-          const naiveUtc = new Date(sv + 'Z');
-          if (isNaN(naiveUtc.getTime())) {
-            logger.warn(
-              { scheduleValue: data.schedule_value },
-              'Invalid timestamp',
-            );
-            break;
-          }
-          try {
-            const formatter = new Intl.DateTimeFormat('en-CA', {
-              timeZone: TIMEZONE,
-              year: 'numeric',
-              month: '2-digit',
-              day: '2-digit',
-              hour: '2-digit',
-              minute: '2-digit',
-              second: '2-digit',
-              hour12: false,
-            });
-            const parts = formatter.formatToParts(naiveUtc);
-            const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-            const hour = p.hour === '24' ? '00' : p.hour;
-            const localFromUtc = new Date(`${p.year}-${p.month}-${p.day}T${hour}:${p.minute}:${p.second}Z`);
-            const offsetMs = naiveUtc.getTime() - localFromUtc.getTime();
-            nextRun = new Date(naiveUtc.getTime() + offsetMs).toISOString();
-          } catch {
+          nextRun = parseLocalTimestamp(data.schedule_value);
+          if (!nextRun) {
             logger.warn(
               { scheduleValue: data.schedule_value, timezone: TIMEZONE },
-              'Failed to parse timestamp in timezone',
+              'Invalid timestamp',
             );
             break;
           }
         }
 
-        const taskId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const contextMode =
-          data.context_mode === 'group' || data.context_mode === 'isolated'
+        const taskId = `${isWatch ? 'watch' : 'task'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        // Watches always run isolated: continuity comes from their notes file,
+        // and they shouldn't bloat the chat session with background checks.
+        const contextMode = isWatch
+          ? 'isolated'
+          : data.context_mode === 'group' || data.context_mode === 'isolated'
             ? data.context_mode
             : 'isolated';
         createTask({
@@ -382,12 +461,14 @@ export async function processTaskIpc(
           schedule_type: scheduleType,
           schedule_value: data.schedule_value,
           context_mode: contextMode,
+          task_type: isWatch ? 'watch' : 'standard',
           next_run: nextRun,
           status: 'active',
           created_at: new Date().toISOString(),
+          expires_at: expiresAt,
         });
         logger.info(
-          { taskId, sourceGroup, targetFolder, contextMode },
+          { taskId, sourceGroup, targetFolder, contextMode, isWatch },
           'Task created via IPC',
         );
       }

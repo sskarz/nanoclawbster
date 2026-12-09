@@ -19,6 +19,12 @@ Single Node.js process that connects to Discord, routes messages to Claude Agent
 | `src/task-scheduler.ts` | Runs scheduled tasks |
 | `src/webhook-server.ts` | Composio + RetellAI webhook receiver |
 | `src/db.ts` | SQLite operations |
+| `src/media.ts` | Voice/audio transcription, GIF link resolution, animated-image previews |
+| `src/watch.ts` | Proactive check-ins ("watches"): prompt wrapping, schedule limits, rate limiting |
+| `scripts/media_tools.py` | Python helper (faster-whisper + Pillow) run from the media venv |
+| `container/agent-runner/src/prompt-additions.ts` | Model choice, web-researcher subagent, Discord capabilities + memory in the system prompt |
+| `container/agent-runner/src/memory-store.ts` | Learned memory file (`groups/{name}/learned-memory.md`) |
+| `container/agent-runner/src/image-tools.ts` | `send_image` / `generate_image` helpers |
 | `groups/{name}/CLAUDE.md` | Per-group memory (isolated) |
 | `container/skills/agent-browser.md` | Browser automation tool (available to all agents via Bash) |
 
@@ -57,6 +63,18 @@ systemctl --user stop nanoclawbster
 systemctl --user restart nanoclawbster
 ```
 
+## Discord Perception & Proactive Features
+
+- **Model**: agents run on `claude-sonnet-5-5` (`AGENT_MODEL` in `prompt-additions.ts`).
+- **Voice/audio/video**: transcribed on the host with local Whisper (`scripts/setup-media.sh` creates `/opt/nanoclaw-media`; default model `base.en`). Low-confidence transcripts are flagged. Without the venv, messages say "could not be transcribed".
+- **GIFs**: Tenor/Klipy/Giphy links and animated attachments become a 4-frame PNG contact sheet the agent can Read.
+- **Reactions**: stored as context-only messages (`messages.is_context_only = 1`). Context-only rows ride along in prompts but never wake the agent, count as a trigger, or answer `ask_user`.
+- **Quiet search**: `WebSearch` is denied on the main thread by a PreToolUse hook and only used inside the `web-researcher` subagent (Haiku, foreground), so replies don't end with a "Sources:" list.
+- **Proactive memory**: `remember` / `forget` tools write `learned-memory.md`, which is injected into the system prompt on every query.
+- **Images**: `send_image` (URL, page og:image, or local file) and `generate_image` (Pollinations free tier: ~1 image / 45 s per IP, watermark).
+- **Watches**: the `watch` tool creates `task_type = 'watch'` tasks (isolated, ≥15 min interval, ≤8 active per chat, optional `expires_at`, ≤`WATCH_MAX_MESSAGES_PER_DAY` posts per chat). Posts from tasks/watches are recorded in chat history as context-only so the conversational session knows what it said.
+- Downloaded media in `data/ipc/{group}/received/` is pruned after 14 days.
+
 ## Trigger Gating (`requiresTrigger`)
 
 Each registered group has a `requires_trigger` flag in the DB (`registered_groups.requires_trigger`):
@@ -84,7 +102,8 @@ Each registered group has an `is_admin` flag in the DB (`registered_groups.is_ad
 - `delegate_task` — delegate a task to a clean-context coding agent (no conversation history)
 
 **All-agent tools** (available to every group):
-- `send_message`, `schedule_task`, `list_tasks`, `pause_task`, `resume_task`, `cancel_task`
+- `send_message`, `ask_user`, `schedule_task`, `list_tasks`, `pause_task`, `resume_task`, `cancel_task`
+- `send_image`, `generate_image`, `remember`, `forget`, `watch`
 
 **How it works:**
 1. **Agent-side gating** (`container/agent-runner/src/ipc-mcp-stdio.ts`): Admin tools are only registered when `NANOCLAWBSTER_IS_ADMIN=1` env var is set. Non-admin agents never see them in the tool list.
