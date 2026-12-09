@@ -115,11 +115,19 @@ describe('customize', () => {
     // Modify the tracked file
     fs.writeFileSync(trackedFile, 'export const x = 2;');
 
-    // Make the base file a directory to cause diff to exit with code 2
-    const baseFilePath = path.join(tmpDir, '.nanoclawbster', 'base', 'src', 'app.ts');
-    fs.mkdirSync(baseFilePath, { recursive: true });
-
-    expect(() => commitCustomize()).toThrow(/diff error/i);
+    // Simulate diff failing (exit status 2) with a stub `diff` on PATH.
+    // (Relying on real diff edge cases is version-dependent: newer GNU
+    // diffutils treats directory-vs-file with -N as a plain difference.)
+    const binDir = path.join(tmpDir, 'fake-bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'diff'), '#!/bin/sh\necho "diff: simulated failure" >&2\nexit 2\n', { mode: 0o755 });
+    const originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
+    try {
+      expect(() => commitCustomize()).toThrow(/diff error/i);
+    } finally {
+      process.env.PATH = originalPath;
+    }
   });
 
   it('startCustomize while active throws', () => {
