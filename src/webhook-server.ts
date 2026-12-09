@@ -316,5 +316,5 @@ export function startWebhookServer(config: WebhookServerConfig): void {
   if (config.composio) routes.push('/webhook/composio');
   if (config.retell) routes.push('/webhook/retell');
   if (config.fitbit) routes.push('/fitbit/callback');
-  server.listen(config.port, () => logger.info({ port: config.port, routes }, 'Webhook server listening'));
+  server.listen(config.port, process.env.WEBHOOK_HOST || '127.0.0.1', () => logger.info({ port: config.port, routes }, 'Webhook server listening'));
 }
