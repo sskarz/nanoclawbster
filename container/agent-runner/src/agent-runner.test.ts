@@ -19,6 +19,7 @@ import {
 import { addMemory, forgetMemory, MAX_ENTRIES, parseMemory, readEntries, renderForPrompt } from './memory-store.js';
 import {
   AGENT_MODEL,
+  buildNotesPrompt,
   buildSystemPromptAppend,
   RESEARCHER_AGENT,
   RESEARCHER_AGENT_NAME,
@@ -243,7 +244,7 @@ describe('prompt additions', () => {
 
   it('appends global instructions, capabilities and memory in order', () => {
     addMemory('Brianc keeps sending GIFs', 'Brianc', { file: memFile });
-    const out = buildSystemPromptAppend({ globalClaudeMd: '# Nano\nbe chill', isScheduledTask: false, memoryFile: memFile });
+    const out = buildSystemPromptAppend({ globalClaudeMd: '# Nano\nbe chill', isScheduledTask: false, memoryFile: memFile, groupDir: dir });
     const iGlobal = out.indexOf('be chill');
     const iCaps = out.indexOf('How you perceive Discord');
     const iMem = out.indexOf('Learned memory');
@@ -256,8 +257,51 @@ describe('prompt additions', () => {
   });
 
   it('skips memory-saving habits for scheduled tasks but still shows memory', () => {
-    const out = buildSystemPromptAppend({ isScheduledTask: true, memoryFile: memFile });
+    const out = buildSystemPromptAppend({ isScheduledTask: true, memoryFile: memFile, groupDir: dir });
     expect(out).not.toContain('Memory habits');
     expect(out).toContain('Learned memory');
+  });
+});
+
+describe('notes index', () => {
+  it('inlines small notes, lists big ones, skips CLAUDE.md/learned memory, summarizes archives', () => {
+    fs.writeFileSync(path.join(dir, 'memory.md'), '# Nano Memory\n- Josh = Jötunn (ID 288881039760293888)');
+    fs.writeFileSync(path.join(dir, 'preferences.md'), 'always run tsc');
+    fs.writeFileSync(path.join(dir, 'big-log.md'), 'x'.repeat(9000));
+    fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'SHOULD NOT APPEAR');
+    fs.writeFileSync(path.join(dir, 'learned-memory.md'), 'ALSO NOT HERE');
+    fs.writeFileSync(path.join(dir, 'notes.txt'), 'not markdown');
+    fs.mkdirSync(path.join(dir, 'conversations'));
+    fs.writeFileSync(path.join(dir, 'conversations', '2026-02-26-a.md'), 'a');
+    fs.writeFileSync(path.join(dir, 'conversations', '2026-12-09-b.md'), 'b');
+
+    const out = buildNotesPrompt(dir);
+    expect(out).toContain('### memory.md');
+    expect(out).toContain('Josh = Jötunn');
+    expect(out).toContain('### preferences.md');
+    expect(out).toMatch(/big-log\.md \(9 KB/);
+    expect(out).not.toContain('x'.repeat(100));
+    expect(out).not.toContain('SHOULD NOT APPEAR');
+    expect(out).not.toContain('ALSO NOT HERE');
+    expect(out).not.toContain('not markdown');
+    expect(out).toContain('2 files');
+    expect(out).toContain('newest 2026-12-09-b.md');
+  });
+
+  it('respects the total inline budget', () => {
+    for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(dir, `n${i}.md`), String(i).repeat(3500));
+    const out = buildNotesPrompt(dir);
+    expect((out.match(/^### /gm) || []).length).toBe(2); // 2 x 3500 fits in 10k, the 3rd would not
+    expect((out.match(/Read it when relevant/g) || []).length).toBe(3);
+  });
+
+  it('is empty for an empty or missing folder', () => {
+    expect(buildNotesPrompt(dir)).toBe('');
+    expect(buildNotesPrompt(path.join(dir, 'nope'))).toBe('');
+  });
+
+  it('memory prompt points at the notes instead of implying total amnesia', () => {
+    const out = buildSystemPromptAppend({ isScheduledTask: false, memoryFile: memFile, groupDir: dir });
+    expect(out).toContain('This is only part of what you know');
   });
 });
