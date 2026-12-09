@@ -12,14 +12,17 @@ import {
   _initTestDatabase,
   createTask,
   getAllTasks,
+  deleteSession,
+  getAllSessions,
   getMessagesSince,
   getNewMessages,
+  setSession,
   setRegisteredGroup,
   storeChatMetadata,
   storeMessage,
 } from './db.js';
 import { IpcDeps, parseLocalTimestamp, processMessageIpc, processTaskIpc } from './ipc.js';
-import { actionableMessages } from './router.js';
+import { actionableMessages, isRawApiError } from './router.js';
 import { RegisteredGroup } from './types.js';
 
 const GENERAL: RegisteredGroup = {
@@ -252,3 +255,18 @@ describe('parseLocalTimestamp', () => {
   });
 });
 
+
+describe('refusal safety net (host side)', () => {
+  it('recognises raw API error text so it is never posted', () => {
+    expect(isRawApiError("API Error: Sonnet 5.5's safeguards flagged this message")).toBe(true);
+    expect(isRawApiError('the API Error was fixed')).toBe(false);
+    expect(isRawApiError("can't help with that one.")).toBe(false);
+  });
+
+  it('deleteSession removes only that group’s stored session', () => {
+    setSession('main', 'poisoned');
+    setSession('discord-dm', 'keep');
+    deleteSession('main');
+    expect(getAllSessions()).toEqual({ 'discord-dm': 'keep' });
+  });
+});

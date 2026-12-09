@@ -30,6 +30,7 @@ import {
 import { cleanupOrphans, ensureContainerRuntimeRunning } from './container-runtime.js';
 import {
   clearAdminGroupFlag,
+  deleteSession,
   getAllChats,
   getAllRegisteredGroups,
   getAllSessions,
@@ -48,7 +49,7 @@ import {
 import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher, tryAnswerPendingQuestion } from './ipc.js';
-import { actionableMessages, findChannel, formatMessages, formatOutbound } from './router.js';
+import { actionableMessages, findChannel, formatMessages, formatOutbound, isRawApiError } from './router.js';
 import { startSchedulerLoop } from './task-scheduler.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
@@ -258,7 +259,11 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
         const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
         logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
-        if (text) {
+        if (text && isRawApiError(text)) {
+          // Backstop: the agent runner already maps API errors/refusals to
+          // friendly replies; never post a raw API error to the chat.
+          logger.warn({ group: group.name }, `Suppressed raw API error output: ${text.slice(0, 200)}`);
+        } else if (text) {
           if (isSystemOnlyBatch) {
             logger.debug({ group: group.name }, `Suppressed agent text for system-only batch: ${text.slice(0, 120)}`);
           } else {
@@ -405,6 +410,13 @@ async function runAgent(
   // session ID, and persisting it would re-poison a session that's mid-cleanup.
   const wrappedOnOutput = onOutput
     ? async (output: ContainerOutput) => {
+        if (output.resetSession) {
+          // The agent hit a safety refusal and dropped its session; never
+          // resume it again (every later turn would be refused too).
+          delete sessions[group.folder];
+          deleteSession(group.folder);
+          logger.warn({ group: group.name }, 'Agent session reset after safety refusal');
+        }
         if (output.status === 'success' && output.newSessionId) {
           sessions[group.folder] = output.newSessionId;
           setSession(group.folder, output.newSessionId);

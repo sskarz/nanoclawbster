@@ -44,6 +44,8 @@ export interface ContainerOutput {
   result: string | null;
   newSessionId?: string;
   error?: string;
+  /** The agent dropped its session (safety refusal); the host must forget it. */
+  resetSession?: boolean;
 }
 
 interface VolumeMount {
@@ -418,6 +420,10 @@ export async function runContainerAgent(
 
           try {
             const parsed: ContainerOutput = JSON.parse(jsonStr);
+            if (parsed.resetSession) {
+              // Don't hand the refused session back to the host at exit.
+              newSessionId = undefined;
+            }
             if (parsed.newSessionId) {
               newSessionId = parsed.newSessionId;
             }

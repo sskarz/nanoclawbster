@@ -26,6 +26,14 @@ export function actionableMessages(messages: NewMessage[]): NewMessage[] {
   return messages.filter((m) => !m.is_context_only);
 }
 
+/**
+ * True for raw API error text ("API Error: …") that the agent SDK can return
+ * as a turn's result. It must never be posted to a chat verbatim.
+ */
+export function isRawApiError(text: string): boolean {
+  return /^\s*API Error\b/.test(text);
+}
+
 export function stripInternalTags(text: string): string {
   return text.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
 }

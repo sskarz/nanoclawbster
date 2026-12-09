@@ -200,4 +200,33 @@ describe('container-runner timeout behavior', () => {
     expect(result.status).toBe('success');
     expect(result.newSessionId).toBe('session-456');
   });
+
+  it('forgets the session id after the agent resets a refused session', async () => {
+    const onOutput = vi.fn(async () => {});
+    const resultPromise = runContainerAgent(testGroup, testInput, () => {}, onOutput);
+
+    // Poisoned session id seen first, then the runner declines + resets.
+    emitOutputMarker(fakeProc, { status: 'success', result: null, newSessionId: 'poisoned-1' });
+    emitOutputMarker(fakeProc, { status: 'success', result: "can't help with that one.", resetSession: true });
+    // A later marker without a session id must not resurrect the old one.
+    emitOutputMarker(fakeProc, { status: 'success', result: null });
+    await vi.advanceTimersByTimeAsync(10);
+    fakeProc.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(10);
+
+    const result = await resultPromise;
+    expect(result.status).toBe('success');
+    expect(result.newSessionId).toBeUndefined();
+    expect(onOutput).toHaveBeenCalledWith(expect.objectContaining({ resetSession: true }));
+  });
+
+  it('a fresh session after a reset is reported normally', async () => {
+    const resultPromise = runContainerAgent(testGroup, testInput, () => {}, vi.fn(async () => {}));
+    emitOutputMarker(fakeProc, { status: 'success', result: null, resetSession: true });
+    emitOutputMarker(fakeProc, { status: 'success', result: 'hey', newSessionId: 'fresh-2' });
+    await vi.advanceTimersByTimeAsync(10);
+    fakeProc.emit('close', 0);
+    await vi.advanceTimersByTimeAsync(10);
+    expect((await resultPromise).newSessionId).toBe('fresh-2');
+  });
 });
