@@ -118,3 +118,28 @@ export const FITBIT_REDIRECT_URI: string =
 // Container path: /workspace/group/.fitbit-token.json
 export const FITBIT_TOKEN_PATH: string =
   process.env['FITBIT_TOKEN_PATH'] ?? envConfig['FITBIT_TOKEN_PATH'] ?? '/root/NanoClawbster/groups/discord-dm/.fitbit-token.json';
+
+// Media processing (voice transcription, GIF previews). Runs a Python helper
+// from a dedicated venv; see scripts/media_tools.py. Missing venv = graceful
+// degradation (no transcripts, GIFs passed through untouched).
+const mediaEnv = readEnvFile(['MEDIA_PYTHON', 'WHISPER_MODEL', 'WHISPER_MODEL_DIR']);
+export const MEDIA_PYTHON: string =
+  process.env.MEDIA_PYTHON || mediaEnv.MEDIA_PYTHON || '/opt/nanoclaw-media/bin/python';
+export const MEDIA_TOOLS_SCRIPT = path.resolve(PROJECT_ROOT, 'scripts', 'media_tools.py');
+// English-only base model: ~3-4s per short clip on this VPS's CPU with
+// near-`small` accuracy. Set WHISPER_MODEL=small (or base for multilingual).
+export const WHISPER_MODEL: string =
+  process.env.WHISPER_MODEL || mediaEnv.WHISPER_MODEL || 'base.en';
+export const WHISPER_MODEL_DIR: string =
+  process.env.WHISPER_MODEL_DIR || mediaEnv.WHISPER_MODEL_DIR || '/opt/nanoclaw-media/models';
+
+// Downloaded attachments / GIF previews older than this are deleted.
+export const RECEIVED_MEDIA_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+// Proactive "watch" check-ins: guardrails so the bot can't spam a channel.
+export const WATCH_MIN_INTERVAL_MS = 15 * 60 * 1000;
+export const WATCH_MAX_ACTIVE_PER_GROUP = 8;
+export const WATCH_MAX_MESSAGES_PER_DAY = parseInt(
+  process.env.WATCH_MAX_MESSAGES_PER_DAY || '8',
+  10,
+);

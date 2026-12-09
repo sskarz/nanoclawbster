@@ -1,0 +1,5 @@
+# Dependencies are installed inside the image from package-lock.json; a
+# host-side node_modules (possibly stale or built for another platform) must
+# not overwrite them via `COPY agent-runner/ ./`.
+agent-runner/node_modules
+agent-runner/dist

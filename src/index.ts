@@ -30,6 +30,7 @@ import {
 import { cleanupOrphans, ensureContainerRuntimeRunning } from './container-runtime.js';
 import {
   clearAdminGroupFlag,
+  deleteSession,
   getAllChats,
   getAllRegisteredGroups,
   getAllSessions,
@@ -48,7 +49,7 @@ import {
 import { GroupQueue } from './group-queue.js';
 import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher, tryAnswerPendingQuestion } from './ipc.js';
-import { findChannel, formatMessages, formatOutbound } from './router.js';
+import { actionableMessages, findChannel, formatMessages, formatOutbound, isRawApiError } from './router.js';
 import { startSchedulerLoop } from './task-scheduler.js';
 import { Channel, NewMessage, RegisteredGroup } from './types.js';
 import { logger } from './logger.js';
@@ -163,11 +164,14 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
   const missedMessages = getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME);
 
-  if (missedMessages.length === 0) return true;
+  // Context-only events (reactions, proactive posts) ride along as context
+  // but never start a run on their own.
+  const actionable = actionableMessages(missedMessages);
+  if (actionable.length === 0) return true;
 
   // System-only batches (e.g. webhook events) — suppress agent text output.
   // Agent must use send_message IPC tool for deliberate notifications.
-  const isSystemOnlyBatch = missedMessages.every(m => m.sender.startsWith('system:'));
+  const isSystemOnlyBatch = actionable.every(m => m.sender.startsWith('system:'));
 
   // Check trigger requirement:
   // - Non-admin groups require a trigger by default (unless requiresTrigger is explicitly false)
@@ -175,7 +179,7 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   const needsTrigger = group.requiresTrigger === true ||
     (!isAdminGroup && group.requiresTrigger !== false);
   if (needsTrigger) {
-    const hasTrigger = missedMessages.some((m) =>
+    const hasTrigger = actionable.some((m) =>
       TRIGGER_PATTERN.test(m.content.trim()),
     );
     if (!hasTrigger) return true;
@@ -214,12 +218,34 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   ]).catch(() => {});
 
   // Keep the typing indicator alive every 8s — Discord clears it after ~10s.
-  // Cleared in the finally block so it always stops, even on errors.
+  // Stopped as soon as the agent reports success/error, not when the container
+  // exits — the container can stay idle for IDLE_TIMEOUT (30min) after the
+  // response is sent, and the user shouldn't see typing during that idle wait.
   const typingInterval = channel.setTyping
     ? setInterval(() => {
         channel.setTyping!(chatJid, true).catch(() => {});
       }, 8000)
     : null;
+
+  let typingStopped = false;
+  const stopTyping = () => {
+    if (typingStopped) return;
+    typingStopped = true;
+    if (typingInterval) clearInterval(typingInterval);
+    channel.setTyping?.(chatJid, false).catch(() => {});
+  };
+
+  // Piped-message intervals can be created after the new-container interval
+  // has already been stopped (e.g. a follow-up message arrives while the
+  // container is idle), so clear them per-event rather than folding into
+  // the idempotent stopTyping helper above.
+  const clearPipedInterval = () => {
+    const piped = pipedTypingIntervals.get(chatJid);
+    if (piped) {
+      clearInterval(piped);
+      pipedTypingIntervals.delete(chatJid);
+    }
+  };
 
   let hadError = false;
   let outputSentToUser = false;
@@ -233,7 +259,11 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
         // Strip <internal>...</internal> blocks — agent uses these for internal reasoning
         const text = raw.replace(/<internal>[\s\S]*?<\/internal>/g, '').trim();
         logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
-        if (text) {
+        if (text && isRawApiError(text)) {
+          // Backstop: the agent runner already maps API errors/refusals to
+          // friendly replies; never post a raw API error to the chat.
+          logger.warn({ group: group.name }, `Suppressed raw API error output: ${text.slice(0, 200)}`);
+        } else if (text) {
           if (isSystemOnlyBatch) {
             logger.debug({ group: group.name }, `Suppressed agent text for system-only batch: ${text.slice(0, 120)}`);
           } else {
@@ -246,12 +276,8 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       }
 
       if (result.status === 'success') {
-        // Clear any piped-message typing interval — agent is done
-        const pipedInterval = pipedTypingIntervals.get(chatJid);
-        if (pipedInterval) {
-          clearInterval(pipedInterval);
-          pipedTypingIntervals.delete(chatJid);
-        }
+        stopTyping();
+        clearPipedInterval();
         if (isSystemOnlyBatch) {
           // Close container promptly — no user to wait for
           setTimeout(() => queue.closeStdin(chatJid), 10_000);
@@ -261,24 +287,17 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       }
 
       if (result.status === 'error') {
-        // Clear any piped-message typing interval on error too
-        const pipedInterval = pipedTypingIntervals.get(chatJid);
-        if (pipedInterval) {
-          clearInterval(pipedInterval);
-          pipedTypingIntervals.delete(chatJid);
-        }
+        stopTyping();
+        clearPipedInterval();
         hadError = true;
       }
     });
   } finally {
-    // Always clear the interval — stops typing indicator immediately after response (or on error)
-    if (typingInterval) clearInterval(typingInterval);
+    // Safety net — if the agent exited without a terminal status, still stop.
+    stopTyping();
+    clearPipedInterval();
   }
 
-  await Promise.race([
-    channel.setTyping?.(chatJid, false),
-    new Promise<void>((resolve) => setTimeout(resolve, 5000)),
-  ]).catch(() => {});
   if (idleTimer) clearTimeout(idleTimer);
 
   if (output! === 'error' || hadError) {
@@ -369,6 +388,8 @@ async function runAgent(
       schedule_value: t.schedule_value,
       status: t.status,
       next_run: t.next_run,
+      task_type: t.task_type,
+      expires_at: t.expires_at ?? null,
     })),
   );
 
@@ -384,10 +405,19 @@ async function runAgent(
     new Set(Object.keys(registeredGroups)),
   );
 
-  // Wrap onOutput to track session ID from streamed results
+  // Wrap onOutput to track session ID from streamed results.
+  // Only persist on success — a failed resume echoes back the same (poisoned)
+  // session ID, and persisting it would re-poison a session that's mid-cleanup.
   const wrappedOnOutput = onOutput
     ? async (output: ContainerOutput) => {
-        if (output.newSessionId) {
+        if (output.resetSession) {
+          // The agent hit a safety refusal and dropped its session; never
+          // resume it again (every later turn would be refused too).
+          delete sessions[group.folder];
+          deleteSession(group.folder);
+          logger.warn({ group: group.name }, 'Agent session reset after safety refusal');
+        }
+        if (output.status === 'success' && output.newSessionId) {
           sessions[group.folder] = output.newSessionId;
           setSession(group.folder, output.newSessionId);
         }
@@ -410,7 +440,8 @@ async function runAgent(
       wrappedOnOutput,
     );
 
-    if (output.newSessionId) {
+    // Only persist on success — see comment on wrappedOnOutput above.
+    if (output.status === 'success' && output.newSessionId) {
       sessions[group.folder] = output.newSessionId;
       setSession(group.folder, output.newSessionId);
     }
@@ -475,7 +506,12 @@ async function startMessageLoop(): Promise<void> {
           // Check if there's a pending ask_user question for this chat.
           // If so, the latest user message is the answer — route it to the
           // waiting container and skip the normal agent flow.
-          const latestUserMessage = groupMessages
+          const actionableNew = actionableMessages(groupMessages);
+          // Only reactions / proactive-post records arrived: keep them as
+          // context for the next real message, don't wake the agent.
+          if (actionableNew.length === 0) continue;
+
+          const latestUserMessage = actionableNew
             .filter(m => !m.is_from_me && !m.is_bot_message)
             .at(-1);
           if (latestUserMessage && tryAnswerPendingQuestion(chatJid, latestUserMessage.content)) {
@@ -495,7 +531,7 @@ async function startMessageLoop(): Promise<void> {
           // Non-trigger messages accumulate in DB and get pulled as
           // context when a trigger eventually arrives.
           if (needsTrigger) {
-            const hasTrigger = groupMessages.some((m) =>
+            const hasTrigger = actionableNew.some((m) =>
               TRIGGER_PATTERN.test(m.content.trim()),
             );
             if (!hasTrigger) continue;
@@ -554,7 +590,9 @@ async function startMessageLoop(): Promise<void> {
 function recoverPendingMessages(): void {
   for (const [chatJid, group] of Object.entries(registeredGroups)) {
     const sinceTimestamp = lastAgentTimestamp[chatJid] || '';
-    const pending = getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME);
+    const pending = actionableMessages(
+      getMessagesSince(chatJid, sinceTimestamp, ASSISTANT_NAME),
+    );
     if (pending.length > 0) {
       logger.info(
         { group: group.name, pendingCount: pending.length },
@@ -682,6 +720,19 @@ async function main(): Promise<void> {
     registerGroup,
     getAvailableGroups,
     writeGroupsSnapshot,
+    recordProactivePost: (chatJid, text, origin) => {
+      storeMessage({
+        id: `proactive-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        chat_jid: chatJid,
+        sender: 'system:proactive',
+        sender_name: `${ASSISTANT_NAME} (you)`,
+        content: `[You posted this on your own from a ${origin === 'watch' ? 'proactive check-in' : 'scheduled task'}] ${text}`,
+        timestamp: new Date().toISOString(),
+        is_from_me: false,
+        is_bot_message: false,
+        is_context_only: true,
+      });
+    },
   });
 
   // Start webhook server for proactive event notifications (Composio and/or RetellAI)

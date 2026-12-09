@@ -6,7 +6,26 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 vi.mock('../config.js', () => ({
   ASSISTANT_NAME: 'Andy',
   TRIGGER_PATTERN: /^@Andy\b/i,
+  RECEIVED_MEDIA_MAX_AGE_MS: 14 * 86400_000,
 }));
+
+// Received media goes to a temp dir instead of data/ipc/<group>/received
+const tmpIpc = vi.hoisted(() => `/tmp/nanoclaw-discord-test-${process.pid}`);
+vi.mock('../group-folder.js', () => ({
+  resolveGroupIpcPath: (folder: string) => `${tmpIpc}/${folder}`,
+}));
+
+// Media helpers: real pure functions, stubbed network/python calls.
+const mediaMock = vi.hoisted(() => ({
+  transcribeAudio: vi.fn(),
+  makeImagePreview: vi.fn(),
+  resolveGifPage: vi.fn(),
+  downloadImage: vi.fn(),
+}));
+vi.mock('../media.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../media.js')>();
+  return { ...actual, ...mediaMock, pruneOldFiles: vi.fn(() => 0) };
+});
 
 // Mock logger
 vi.mock('../logger.js', () => ({
@@ -27,6 +46,7 @@ const clientRef = vi.hoisted(() => ({ current: null as any }));
 vi.mock('discord.js', () => {
   const Events = {
     MessageCreate: 'messageCreate',
+    MessageReactionAdd: 'messageReactionAdd',
     ClientReady: 'ready',
     Error: 'error',
   };
@@ -36,11 +56,18 @@ vi.mock('discord.js', () => {
     GuildMessages: 2,
     MessageContent: 4,
     DirectMessages: 8,
+    GuildMessageReactions: 16,
+    DirectMessageReactions: 32,
   };
 
   const Partials = {
     Channel: 0,
+    Message: 1,
+    Reaction: 2,
+    User: 3,
   };
+
+  const MessageFlags = { IsVoiceMessage: 8192 };
 
   class MockClient {
     eventHandlers = new Map<string, Handler[]>();
@@ -95,6 +122,7 @@ vi.mock('discord.js', () => {
     Events,
     GatewayIntentBits,
     Partials,
+    MessageFlags,
     TextChannel,
   };
 });
@@ -136,6 +164,7 @@ function createMessage(overrides: {
   attachments?: Map<string, any>;
   reference?: { messageId?: string };
   mentionsBotId?: boolean;
+  isVoiceMessage?: boolean;
 }) {
   const channelId = overrides.channelId ?? '1234567890123456';
   const authorId = overrides.authorId ?? '55512345';
@@ -177,6 +206,7 @@ function createMessage(overrides: {
     },
     attachments: overrides.attachments ?? new Map(),
     reference: overrides.reference ?? null,
+    flags: { has: (f: number) => !!overrides.isVoiceMessage && f === 8192 },
   };
 }
 
@@ -644,4 +674,205 @@ describe('DiscordChannel', () => {
       expect(channel.name).toBe('discord');
     });
   });
+
+  // --- Voice messages, audio, GIFs, reactions ---
+
+  describe('media handling', () => {
+    const fetchMock = vi.fn();
+    beforeEach(() => {
+      fetchMock.mockReset().mockResolvedValue({
+        ok: true,
+        arrayBuffer: async () => new ArrayBuffer(16),
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      mediaMock.transcribeAudio.mockReset();
+      mediaMock.makeImagePreview.mockReset();
+      mediaMock.resolveGifPage.mockReset();
+      mediaMock.downloadImage.mockReset();
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function attachment(over: Record<string, any>) {
+      return new Map([['a1', { url: 'https://cdn.discordapp.com/x', size: 1000, ...over }]]);
+    }
+
+    it('transcribes Discord voice messages and stores the transcript', async () => {
+      mediaMock.transcribeAudio.mockResolvedValue({ text: 'yo guys im fine', language: 'en', duration: 5.2, truncated: false });
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({
+        content: '',
+        isVoiceMessage: true,
+        attachments: attachment({ name: 'voice-message.ogg', contentType: 'audio/ogg', duration: 5.2 }),
+      }));
+      expect(mediaMock.transcribeAudio).toHaveBeenCalledOnce();
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'dc:1234567890123456',
+        expect.objectContaining({ content: '[Voice message (0:05) — transcript: "yo guys im fine"]' }),
+      );
+    });
+
+    it('still delivers a voice message when transcription is unavailable', async () => {
+      mediaMock.transcribeAudio.mockResolvedValue(null);
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({
+        content: '',
+        isVoiceMessage: true,
+        attachments: attachment({ name: 'voice-message.ogg', contentType: 'audio/ogg', duration: 3 }),
+      }));
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'dc:1234567890123456',
+        expect.objectContaining({ content: '[Voice message (0:03) — could not be transcribed]' }),
+      );
+    });
+
+    it('transcribes videos but keeps the file path for the agent', async () => {
+      mediaMock.transcribeAudio.mockResolvedValue({ text: 'watch this', language: 'en', duration: 9, truncated: false });
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({
+        content: 'lol',
+        attachments: attachment({ name: 'clip.mp4', contentType: 'video/mp4' }),
+      }));
+      const stored = (opts.onMessage as any).mock.calls[0][1].content as string;
+      expect(stored).toContain('[Video: clip.mp4 (0:09) — transcript: "watch this" → /workspace/ipc/received/msg_001-clip.mp4]');
+    });
+
+    it('turns Tenor/Klipy links into a titled GIF preview the agent can read', async () => {
+      mediaMock.resolveGifPage.mockResolvedValue({ mediaUrl: 'https://static.klipy.com/x.gif', title: 'Tiger Tiger Woods' });
+      mediaMock.downloadImage.mockResolvedValue({ data: Buffer.from('GIF89a0000000000'), ext: 'gif' });
+      mediaMock.makeImagePreview.mockResolvedValue({ frames: 4, animated: true });
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({ content: 'https://klipy.com/gifs/tiger-tiger-woods' }));
+      const stored = (opts.onMessage as any).mock.calls[0][1].content as string;
+      expect(stored).toBe(
+        'https://klipy.com/gifs/tiger-tiger-woods\n[GIF "Tiger Tiger Woods" → /workspace/ipc/received/msg_001-link1.preview.png (frames from the animation, in order left-to-right, top-to-bottom)]',
+      );
+    });
+
+    it('falls back to the slug title when a GIF page cannot be loaded', async () => {
+      mediaMock.resolveGifPage.mockResolvedValue(null);
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({ content: 'https://tenor.com/view/komaru-explode-nuke-button-cat-gif-41273861' }));
+      const stored = (opts.onMessage as any).mock.calls[0][1].content as string;
+      expect(stored).toContain(`[GIF: "komaru explode nuke button cat" (couldn't load the image)]`);
+    });
+
+    it('leaves non-image links alone', async () => {
+      mediaMock.downloadImage.mockResolvedValue(null);
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await triggerMessage(createMessage({ content: 'https://example.com/not-really.png' }));
+      expect((opts.onMessage as any).mock.calls[0][1].content).toBe('https://example.com/not-really.png');
+    });
+
+    it('stores messages in arrival order even when an earlier one is slow', async () => {
+      let release!: () => void;
+      mediaMock.transcribeAudio.mockImplementation(
+        () => new Promise((r) => { release = () => r({ text: 'first', language: 'en', duration: 1, truncated: false }); }),
+      );
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      const handlers = currentClient().eventHandlers.get('messageCreate');
+      const p1 = handlers[0](createMessage({
+        messageId: 'voice', content: '', isVoiceMessage: true,
+        attachments: attachment({ name: 'voice-message.ogg', contentType: 'audio/ogg' }),
+      }));
+      const p2 = handlers[0](createMessage({ messageId: 'text', content: 'second' }));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(opts.onMessage).not.toHaveBeenCalled(); // text waits behind the voice message
+      release();
+      await Promise.all([p1, p2]);
+      expect((opts.onMessage as any).mock.calls.map((c: any[]) => c[1].id)).toEqual(['voice', 'text']);
+    });
+  });
+
+  describe('reactions', () => {
+    function reactionEvent(over: { emojiName?: string; emojiId?: string | null; authorId?: string; content?: string; userBot?: boolean; channelId?: string } = {}) {
+      const message = {
+        id: 'target_1',
+        channelId: over.channelId ?? '1234567890123456',
+        partial: false,
+        content: over.content ?? 'hand job. not falling for that one either',
+        attachments: new Map(),
+        author: { id: over.authorId ?? '999888777', username: 'Andy', displayName: 'Andy' },
+        member: null,
+        guild: { members: { cache: new Map([['55512345', { displayName: 'Josh' }]]) } },
+      };
+      const reaction = {
+        partial: false,
+        message,
+        emoji: { name: over.emojiName ?? '😂', id: over.emojiId ?? null },
+      };
+      const user = { id: '55512345', bot: over.userBot ?? false, partial: false, username: 'josh', displayName: 'josh' };
+      return { reaction, user };
+    }
+
+    async function fireReaction(ev: ReturnType<typeof reactionEvent>) {
+      const handlers = currentClient().eventHandlers.get('messageReactionAdd') || [];
+      for (const h of handlers) await h(ev.reaction, ev.user);
+    }
+
+    it('stores a context-only reaction on the bot’s message', async () => {
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await fireReaction(reactionEvent());
+      expect(opts.onMessage).toHaveBeenCalledWith(
+        'dc:1234567890123456',
+        expect.objectContaining({
+          id: 'reaction-target_1-55512345-😂',
+          sender: '55512345',
+          sender_name: 'Josh',
+          content: '[Reaction] 😂 on your message: "hand job. not falling for that one either"',
+          is_context_only: true,
+        }),
+      );
+    });
+
+    it('describes reactions to other people’s messages and custom emoji', async () => {
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      const ev = reactionEvent({ authorId: '42', emojiName: 'kekw', emojiId: '1234', content: 'lakers by 20' });
+      (ev.reaction.message as any).author = { id: '42', username: 'brian', displayName: 'Brian' };
+      await fireReaction(ev);
+      expect((opts.onMessage as any).mock.calls[0][1].content).toBe('[Reaction] :kekw: on Brian\'s message: "lakers by 20"');
+    });
+
+    it('ignores bot reactions and unregistered channels', async () => {
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      await fireReaction(reactionEvent({ userBot: true }));
+      await fireReaction(reactionEvent({ channelId: '999' }));
+      expect(opts.onMessage).not.toHaveBeenCalled();
+    });
+
+    it('fetches partial reactions (messages from before the bot started)', async () => {
+      const opts = createTestOpts();
+      const channel = new DiscordChannel('t', opts);
+      await channel.connect();
+      const ev = reactionEvent();
+      const full = { ...ev.reaction, partial: false };
+      (ev.reaction as any).partial = true;
+      (ev.reaction as any).fetch = vi.fn().mockResolvedValue(full);
+      await fireReaction(ev);
+      expect((ev.reaction as any).fetch).toHaveBeenCalled();
+      expect(opts.onMessage).toHaveBeenCalledOnce();
+    });
+  });
 });
+

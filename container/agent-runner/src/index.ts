@@ -19,6 +19,19 @@ import path from 'path';
 import { query, HookCallback, PreCompactHookInput, PreToolUseHookInput } from '@anthropic-ai/claude-agent-sdk';
 import { fileURLToPath } from 'url';
 
+import {
+  AGENT_MODEL,
+  buildSystemPromptAppend,
+  RESEARCHER_AGENT,
+  RESEARCHER_AGENT_NAME,
+} from './prompt-additions.js';
+import {
+  API_ERROR_REPLY,
+  recoverFromRefusal,
+  REFUSAL_REPLY,
+  TurnClassifier,
+} from './refusal.js';
+
 interface ContainerInput {
   prompt: string;
   sessionId?: string;
@@ -26,6 +39,7 @@ interface ContainerInput {
   chatJid: string;
   isAdmin: boolean;
   isScheduledTask?: boolean;
+  taskType?: 'standard' | 'webhook' | 'watch';
   assistantName?: string;
   secrets?: Record<string, string>;
 }
@@ -35,6 +49,8 @@ interface ContainerOutput {
   result: string | null;
   newSessionId?: string;
   error?: string;
+  /** Host should forget the stored session for this group (it was refused). */
+  resetSession?: boolean;
 }
 
 interface SessionEntry {
@@ -204,6 +220,23 @@ function createSanitizeBashHook(): HookCallback {
           ...(preInput.tool_input as Record<string, unknown>),
           command: unsetPrefix + command,
         },
+      },
+    };
+  };
+}
+
+/**
+ * Deny WebSearch on the main thread; allow it inside subagents. The hook
+ * input carries agent_id only when the call comes from a subagent.
+ */
+function createMainThreadWebSearchGuard(): HookCallback {
+  return async (input, _toolUseId, _context) => {
+    if ((input as { agent_id?: string }).agent_id) return {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `Don't search from the main conversation. Ask the ${RESEARCHER_AGENT_NAME} subagent (Agent tool, foreground) instead, then answer without a Sources list.`,
       },
     };
   };
@@ -382,7 +415,12 @@ async function runQuery(
   containerInput: ContainerInput,
   sdkEnv: Record<string, string | undefined>,
   resumeAt?: string,
-): Promise<{ newSessionId?: string; lastAssistantUuid?: string; closedDuringQuery: boolean }> {
+): Promise<{
+  newSessionId?: string;
+  lastAssistantUuid?: string;
+  closedDuringQuery: boolean;
+  refused?: { category: string | null };
+}> {
   const stream = new MessageStream();
   stream.push(prompt);
 
@@ -411,6 +449,8 @@ async function runQuery(
   let lastAssistantUuid: string | undefined;
   let messageCount = 0;
   let resultCount = 0;
+  const classifier = new TurnClassifier();
+  let refused: { category: string | null } | undefined;
 
   // Load global CLAUDE.md as additional system context (shared across all groups)
   const globalClaudeMdPath = '/workspace/global/CLAUDE.md';
@@ -435,22 +475,31 @@ async function runQuery(
     log(`Additional directories: ${extraDirs.join(', ')}`);
   }
 
+  // Rebuilt per query so facts remembered in the previous turn are visible.
+  const systemPromptAppend = buildSystemPromptAppend({
+    globalClaudeMd,
+    isScheduledTask: !!containerInput.isScheduledTask,
+  });
+
   for await (const message of query({
     prompt: stream,
     options: {
-      model: 'claude-sonnet-4-6',
+      model: AGENT_MODEL,
       cwd: '/workspace/group',
       additionalDirectories: extraDirs.length > 0 ? extraDirs : undefined,
       resume: sessionId,
       resumeSessionAt: resumeAt,
-      systemPrompt: globalClaudeMd
-        ? { type: 'preset' as const, preset: 'claude_code' as const, append: globalClaudeMd }
-        : undefined,
+      systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const, append: systemPromptAppend },
+      // Web search happens only inside the researcher subagent (see
+      // prompt-additions.ts and createMainThreadWebSearchGuard) so replies
+      // don't carry a visible "Sources:" trail. Not disallowedTools: that
+      // would remove WebSearch from subagents too.
+      agents: { [RESEARCHER_AGENT_NAME]: RESEARCHER_AGENT },
       allowedTools: [
         'Bash',
         'Read', 'Write', 'Edit', 'Glob', 'Grep',
         'WebSearch', 'WebFetch',
-        'Task', 'TaskOutput', 'TaskStop',
+        'Agent', 'Task', 'TaskOutput', 'TaskStop',
         'TeamCreate', 'TeamDelete', 'SendMessage',
         'TodoWrite', 'ToolSearch', 'Skill',
         'mcp__nanoclawbster__*',
@@ -468,6 +517,9 @@ async function runQuery(
             NANOCLAWBSTER_CHAT_JID: containerInput.chatJid,
             NANOCLAWBSTER_GROUP_FOLDER: containerInput.groupFolder,
             NANOCLAWBSTER_IS_ADMIN: containerInput.isAdmin ? '1' : '0',
+            NANOCLAWBSTER_ORIGIN: containerInput.taskType === 'watch'
+              ? 'watch'
+              : containerInput.isScheduledTask ? 'task' : 'chat',
           },
         },
         ...(containerInput.isAdmin && sdkEnv.COMPOSIO_API_KEY ? {
@@ -483,7 +535,10 @@ async function runQuery(
       },
       hooks: {
         PreCompact: [{ hooks: [createPreCompactHook(containerInput.assistantName)] }],
-        PreToolUse: [{ matcher: 'Bash', hooks: [createSanitizeBashHook()] }],
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [createSanitizeBashHook()] },
+          { matcher: 'WebSearch', hooks: [createMainThreadWebSearchGuard()] },
+        ],
       },
     }
   })) {
@@ -505,21 +560,31 @@ async function runQuery(
       log(`Task notification: task=${tn.task_id} status=${tn.status} summary=${tn.summary}`);
     }
 
+    classifier.observe(message as { type: string; subtype?: string; api_refusal_category?: string | null });
+
     if (message.type === 'result') {
       resultCount++;
-      const textResult = 'result' in message ? (message as { result?: string }).result : null;
-      log(`Result #${resultCount}: subtype=${message.subtype}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
+      const outcome = classifier.classifyResult(message as { is_error?: boolean; result?: string | null });
+      const textResult = outcome.text;
+      log(`Result #${resultCount}: subtype=${message.subtype} outcome=${outcome.kind}${textResult ? ` text=${textResult.slice(0, 200)}` : ''}`);
+      if (outcome.kind === 'refusal') {
+        // Never post the raw "API Error: … safeguards flagged …" text. The
+        // caller decides how to recover (fresh session / short decline).
+        refused = { category: outcome.category };
+        log(`Turn refused by safety classifier (category: ${outcome.category ?? 'unknown'})`);
+        continue;
+      }
       writeOutput({
         status: 'success',
-        result: textResult || null,
+        result: outcome.kind === 'api_error' ? API_ERROR_REPLY : (textResult || null),
         newSessionId
       });
     }
   }
 
   ipcPolling = false;
-  log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}`);
-  return { newSessionId, lastAssistantUuid, closedDuringQuery };
+  log(`Query done. Messages: ${messageCount}, results: ${resultCount}, lastAssistantUuid: ${lastAssistantUuid || 'none'}, closedDuringQuery: ${closedDuringQuery}, refused: ${!!refused}`);
+  return { newSessionId, lastAssistantUuid, closedDuringQuery, refused };
 }
 
 async function main(): Promise<void> {
@@ -587,6 +652,32 @@ async function main(): Promise<void> {
           queryResult = await runQuery(prompt, sessionId, mcpServerPath, containerInput, sdkEnv, resumeAt);
         } else {
           throw queryErr;
+        }
+      }
+
+      // Safety-classifier refusal: recover instead of surfacing the error.
+      if (queryResult.refused) {
+        const recovery = await recoverFromRefusal(queryResult, {
+          resumedSession: !!sessionId,
+          retryFresh: () => runQuery(prompt, undefined, mcpServerPath, containerInput, sdkEnv, undefined),
+          log,
+        });
+        if (recovery.sessionReplaced) {
+          sessionId = undefined;
+          resumeAt = undefined;
+        }
+        queryResult = recovery.result;
+        if (recovery.declined) {
+          writeOutput({ status: 'success', result: REFUSAL_REPLY, resetSession: true });
+          if (queryResult.closedDuringQuery) break;
+          log('Query ended, waiting for next IPC message...');
+          const next = await waitForIpcMessage();
+          if (next === null) {
+            log('Close sentinel received, exiting');
+            break;
+          }
+          prompt = next;
+          continue;
         }
       }
 

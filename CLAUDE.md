@@ -19,6 +19,12 @@ Single Node.js process that connects to Discord, routes messages to Claude Agent
 | `src/task-scheduler.ts` | Runs scheduled tasks |
 | `src/webhook-server.ts` | Composio + RetellAI webhook receiver |
 | `src/db.ts` | SQLite operations |
+| `src/media.ts` | Voice/audio transcription, GIF link resolution, animated-image previews |
+| `src/watch.ts` | Proactive check-ins ("watches"): prompt wrapping, schedule limits, rate limiting |
+| `scripts/media_tools.py` | Python helper (faster-whisper + Pillow) run from the media venv |
+| `container/agent-runner/src/prompt-additions.ts` | Model choice, web-researcher subagent, Discord capabilities + memory in the system prompt |
+| `container/agent-runner/src/memory-store.ts` | Learned memory file (`groups/{name}/learned-memory.md`) |
+| `container/agent-runner/src/image-tools.ts` | `send_image` / `generate_image` helpers |
 | `groups/{name}/CLAUDE.md` | Per-group memory (isolated) |
 | `container/skills/agent-browser.md` | Browser automation tool (available to all agents via Bash) |
 
@@ -57,6 +63,18 @@ systemctl --user stop nanoclawbster
 systemctl --user restart nanoclawbster
 ```
 
+## Discord Perception & Proactive Features
+
+- **Model**: agents run on `claude-sonnet-5-5` (`AGENT_MODEL` in `prompt-additions.ts`).
+- **Voice/audio/video**: transcribed on the host with local Whisper (`scripts/setup-media.sh` creates `/opt/nanoclaw-media`; default model `base.en`). Low-confidence transcripts are flagged. Without the venv, messages say "could not be transcribed".
+- **GIFs**: Tenor/Klipy/Giphy links and animated attachments become a 4-frame PNG contact sheet the agent can Read.
+- **Reactions**: stored as context-only messages (`messages.is_context_only = 1`). Context-only rows ride along in prompts but never wake the agent, count as a trigger, or answer `ask_user`.
+- **Quiet search**: `WebSearch` is denied on the main thread by a PreToolUse hook and only used inside the `web-researcher` subagent (Haiku, foreground), so replies don't end with a "Sources:" list.
+- **Proactive memory**: `remember` / `forget` tools write `learned-memory.md`, which is injected into the system prompt on every query.
+- **Images**: `send_image` (URL, page og:image, or local file) and `generate_image` (Pollinations free tier: ~1 image / 45 s per IP, watermark).
+- **Watches**: the `watch` tool creates `task_type = 'watch'` tasks (isolated, ≥15 min interval, ≤8 active per chat, optional `expires_at`, ≤`WATCH_MAX_MESSAGES_PER_DAY` posts per chat). Posts from tasks/watches are recorded in chat history as context-only so the conversational session knows what it said.
+- Downloaded media in `data/ipc/{group}/received/` is pruned after 14 days.
+
 ## Trigger Gating (`requiresTrigger`)
 
 Each registered group has a `requires_trigger` flag in the DB (`registered_groups.requires_trigger`):
@@ -84,7 +102,8 @@ Each registered group has an `is_admin` flag in the DB (`registered_groups.is_ad
 - `delegate_task` — delegate a task to a clean-context coding agent (no conversation history)
 
 **All-agent tools** (available to every group):
-- `send_message`, `schedule_task`, `list_tasks`, `pause_task`, `resume_task`, `cancel_task`
+- `send_message`, `ask_user`, `schedule_task`, `list_tasks`, `pause_task`, `resume_task`, `cancel_task`
+- `send_image`, `generate_image`, `remember`, `forget`, `watch`
 
 **How it works:**
 1. **Agent-side gating** (`container/agent-runner/src/ipc-mcp-stdio.ts`): Admin tools are only registered when `NANOCLAWBSTER_IS_ADMIN=1` env var is set. Non-admin agents never see them in the tool list.
@@ -97,6 +116,29 @@ const db = new Database('store/messages.db');
 db.prepare('UPDATE registered_groups SET is_admin = 1 WHERE folder = ?').run('your-folder');
 db.prepare('UPDATE registered_groups SET is_admin = 0 WHERE folder = ?').run('old-folder');
 ```
+
+## Clearing a Stuck Session
+
+If an agent keeps hitting an API error (e.g. safety/policy violation) on every message, the offending content is in its conversation context. Three things must be done together:
+
+1. **Kill the running container** — the service restart does NOT kill Docker containers; they become orphans and keep the poisoned context in memory, recreating the JSONL with the same session ID even after you delete it.
+2. **Delete the session JSONL** from `.claude/projects/`.
+3. **Clear the DB session row** so the host doesn't try to resume the old session ID.
+
+```bash
+# 1. Kill any running container for the group
+docker kill $(docker ps --filter name=nanoclawbster-main --format '{{.Names}}') 2>/dev/null || true
+
+# 2. Delete the session JSONL (replace SESSION_ID with actual ID from DB)
+SESSION_ID=$(sqlite3 store/messages.db "SELECT session_id FROM sessions WHERE group_folder = 'main';")
+rm -f "data/sessions/main/.claude/projects/-workspace-group/${SESSION_ID}.jsonl"
+rm -rf "data/sessions/main/.claude/projects/-workspace-group/${SESSION_ID}"
+
+# 3. Clear the DB session
+sqlite3 store/messages.db "DELETE FROM sessions WHERE group_folder = 'main';"
+```
+
+Replace `'main'` with the relevant group folder name. No service restart needed after this — the next @mention spawns a fresh container with a clean session.
 
 ## Container Build Cache
 

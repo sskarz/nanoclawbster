@@ -12,6 +12,9 @@ import path from 'path';
 import https from 'https';
 import { CronExpressionParser } from 'cron-parser';
 
+import { copyLocalImage, fetchImage, generateImage } from './image-tools.js';
+import { addMemory, forgetMemory, MAX_ENTRIES } from './memory-store.js';
+
 const IPC_DIR = '/workspace/ipc';
 const MESSAGES_DIR = path.join(IPC_DIR, 'messages');
 const TASKS_DIR = path.join(IPC_DIR, 'tasks');
@@ -25,6 +28,18 @@ const ASK_USER_DEFAULT_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
 const chatJid = process.env.NANOCLAWBSTER_CHAT_JID!;
 const groupFolder = process.env.NANOCLAWBSTER_GROUP_FOLDER!;
 const isAdmin = process.env.NANOCLAWBSTER_IS_ADMIN === '1';
+// 'chat' (normal conversation), 'task' (scheduled task) or 'watch' (proactive
+// check-in). The host rate-limits watch messages and records task/watch posts
+// in the chat history so the conversational session knows about them.
+const origin = process.env.NANOCLAWBSTER_ORIGIN || 'chat';
+
+function textResult(text: string, isError = false) {
+  return { content: [{ type: 'text' as const, text }], ...(isError ? { isError: true } : {}) };
+}
+
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 function writeIpcFile(dir: string, data: object): string {
   fs.mkdirSync(dir, { recursive: true });
@@ -66,6 +81,7 @@ server.registerTool(
       groupFolder,
       timestamp: new Date().toISOString(),
       files: args.files?.length ? args.files : undefined,
+      origin,
     };
 
     writeIpcFile(MESSAGES_DIR, data);
@@ -120,6 +136,183 @@ server.registerTool(
 
       await new Promise(r => setTimeout(r, ASK_USER_POLL_MS));
     }
+  },
+);
+
+server.registerTool(
+  'send_image',
+  {
+    description: `Post an image to the chat, with an optional caption. Use this whenever an image would say it better than words — a photo of the thing being discussed, a meme, a chart you made, a screenshot.
+
+source can be:
+• a direct image URL (png/jpg/gif/webp)
+• a normal web page URL — its preview image (og:image) is used, e.g. an article or product page
+• a local file path, e.g. a chart you rendered, a screenshot from agent-browser, or an image someone sent (/workspace/ipc/received/...)
+
+To find an image on the web, look one up first (web-researcher subagent or agent-browser), then pass its URL here.
+The image (with its caption) is posted right away as its own message, and your final reply is posted separately after it. So put what you want to say in the caption, and don't follow up with "posted it" / "here you go" — if you have nothing to add, wrap your final reply in <internal> tags so nothing extra is sent. Don't paste the image URL in your reply either.`,
+    inputSchema: {
+      source: z.string().describe('Image URL, web page URL, or absolute local file path'),
+      caption: z.string().optional().describe('Optional text sent with the image'),
+    },
+  },
+  async (args: { source: string; caption?: string }) => {
+    try {
+      const file = /^https?:\/\//i.test(args.source)
+        ? await fetchImage(args.source, ATTACHMENTS_DIR)
+        : copyLocalImage(args.source, ATTACHMENTS_DIR);
+      writeIpcFile(MESSAGES_DIR, {
+        type: 'message',
+        chatJid,
+        text: args.caption || '',
+        groupFolder,
+        timestamp: new Date().toISOString(),
+        files: [file],
+        origin,
+      });
+      return textResult('Image posted to the chat.');
+    } catch (err) {
+      return textResult(`Couldn't send that image: ${errMsg(err)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  'generate_image',
+  {
+    description: `Create an image from a text description (AI image generation) and, by default, post it to the chat. Good for "draw me…", visual jokes, illustrating an idea, mockups.
+
+Write a vivid, specific prompt (subject, style, composition, lighting). Set send=false to look at the result first (Read the returned path) and then post it with send_image.
+Like send_image, the image and caption are their own message: don't follow up with "here it is" — wrap your final reply in <internal> tags if you have nothing to add.
+Don't try to recreate specific copyrighted characters or artwork (game/movie/anime characters, logos) — make an original take on the idea instead (e.g. "a stressed engineer in a hextech-style lab coat" rather than a named character).
+Note: the prompt is sent to a free third-party service (Pollinations, max ~1 image per 45 s, small watermark); don't put private information in it. Generation takes 5–60 seconds. For charts, diagrams or text-heavy graphics, rendering them yourself (Python/HTML + agent-browser screenshot) and using send_image gives more accurate results.`,
+    inputSchema: {
+      prompt: z.string().describe('Detailed description of the image to create'),
+      caption: z.string().optional().describe('Optional text sent with the image'),
+      width: z.number().optional().describe('Pixels, 256–1536 (default 1024)'),
+      height: z.number().optional().describe('Pixels, 256–1536 (default 1024)'),
+      send: z.boolean().optional().describe('Post to the chat immediately (default true)'),
+    },
+  },
+  async (args: { prompt: string; caption?: string; width?: number; height?: number; send?: boolean }) => {
+    try {
+      const file = await generateImage(args.prompt, ATTACHMENTS_DIR, { width: args.width, height: args.height });
+      const fullPath = path.join(ATTACHMENTS_DIR, file);
+      if (args.send === false) {
+        // Keep a copy outside attachments/ — the host deletes attachments after sending.
+        const keepDir = '/workspace/group/generated';
+        fs.mkdirSync(keepDir, { recursive: true });
+        const keepPath = path.join(keepDir, file);
+        fs.renameSync(fullPath, keepPath);
+        return textResult(`Image generated at ${keepPath} (not posted). Read it to check, then send_image with that path to post it.`);
+      }
+      writeIpcFile(MESSAGES_DIR, {
+        type: 'message',
+        chatJid,
+        text: args.caption || '',
+        groupFolder,
+        timestamp: new Date().toISOString(),
+        files: [file],
+        origin,
+      });
+      return textResult('Image generated and posted to the chat.');
+    } catch (err) {
+      return textResult(`Image generation failed: ${errMsg(err)}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  'remember',
+  {
+    description: `Save a durable fact to your long-term memory. Saved facts are shown to you automatically at the start of every future conversation (the "Learned memory" section of your instructions).
+
+Use it proactively, without being asked and without announcing it, whenever you learn something that will still matter in a week: who someone is (name ↔ nickname, job, school, where they live), their preferences and projects, plans and dates, ongoing storylines and running jokes, commitments you made. One self-contained fact per call, written so it makes sense with no context.
+
+Don't save: trivia you could look up, one-off small talk, anything already in your memory, secrets/passwords, or sensitive personal details someone wouldn't want kept (health, finances) unless they asked you to remember them.
+If a fact changed (new job, plans moved), pass replaces with the old fact's id.`,
+    inputSchema: {
+      fact: z.string().describe('The fact, as one clear sentence'),
+      about: z.string().optional().describe('Who or what it is about (a person\'s name, a project) — helps grouping'),
+      replaces: z.string().optional().describe('id (m-xxxx) of an outdated memory this one supersedes'),
+    },
+  },
+  async (args: { fact: string; about?: string; replaces?: string }) => {
+    const r = addMemory(args.fact, args.about, { replaces: args.replaces });
+    switch (r.status) {
+      case 'added':
+        return textResult(`Saved (${r.entry.id}). ${r.total}/${MAX_ENTRIES} memories.${r.total > MAX_ENTRIES * 0.9 ? ' Memory is nearly full: merge or forget stale facts soon.' : ''}`);
+      case 'duplicate':
+        return textResult(`Already remembered (${r.entry.id}).`);
+      case 'full':
+        return textResult(`Memory is full (${r.total}). Forget or merge outdated facts first.`, true);
+      default:
+        return textResult(`Not saved: ${r.reason}`, true);
+    }
+  },
+);
+
+server.registerTool(
+  'forget',
+  {
+    description: 'Remove facts from your long-term memory — when something is outdated, wrong, or someone asks you to forget it. Pass a memory id (m-xxxx) or text that appears in the fact.',
+    inputSchema: {
+      what: z.string().describe('Memory id like m-k3x9q2, or text contained in the fact(s) to remove'),
+    },
+  },
+  async (args: { what: string }) => {
+    const removed = forgetMemory(args.what);
+    if (removed.length === 0) return textResult('No matching memory found.');
+    return textResult(`Forgot ${removed.length}: ${removed.map((e) => `${e.id} "${e.fact}"`).join('; ')}`);
+  },
+);
+
+server.registerTool(
+  'watch',
+  {
+    description: `Set up a proactive check-in: a background job that keeps an eye on something and pings the chat on its own when there's news — without anyone having to ask. Examples: a Lakers game in progress (post the final score), an app getting featured or launching, a product drop going live, a release shipping, an event selling out.
+
+You may create watches on your own initiative when the chat clearly cares about something time-sensitive (mention it in one short line when you do, e.g. "i'll keep an eye on it and post the final"). Don't create watches for things nobody asked about or cares about.
+
+Each check runs in the background with no chat history; it gets your instructions plus its own notes file, posts only when something is new, and can cancel itself when the thing is over. Keep instructions specific: what to check, where, and what counts as worth posting.
+
+Limits: runs at most every 15 minutes, max 8 active watches per chat, and at most a few proactive posts per day. Pick the sparsest schedule that works (game: every 30 min during the game window; launches/features: a few times a day). Always set expires_at for things with a natural end. All times are PST/PDT (America/Los_Angeles).`,
+    inputSchema: {
+      what: z.string().describe('Instructions for each check: what to look for, where to check, and what is worth posting. Self-contained — the check has no chat history.'),
+      schedule_type: z.enum(['cron', 'interval']).describe('cron = specific times, interval = every N milliseconds'),
+      schedule_value: z.string().describe('cron like "*/30 16-20 * * *" (PST) or interval ms like "3600000"'),
+      expires_at: z.string().optional().describe('When to stop checking, PST/PDT without timezone suffix, e.g. "2026-12-10T23:00:00"'),
+    },
+  },
+  async (args: { what: string; schedule_type: 'cron' | 'interval'; schedule_value: string; expires_at?: string }) => {
+    if (args.schedule_type === 'cron') {
+      try {
+        CronExpressionParser.parse(args.schedule_value);
+      } catch {
+        return textResult(`Invalid cron: "${args.schedule_value}".`, true);
+      }
+    } else {
+      const ms = parseInt(args.schedule_value, 10);
+      if (isNaN(ms) || ms < 15 * 60 * 1000) {
+        return textResult('Interval must be at least 900000 ms (15 minutes).', true);
+      }
+    }
+    if (args.expires_at && (/[Zz]$/.test(args.expires_at) || isNaN(new Date(args.expires_at).getTime()))) {
+      return textResult(`expires_at must be a PST/PDT time without timezone suffix, like "2026-12-10T23:00:00".`, true);
+    }
+    const filename = writeIpcFile(TASKS_DIR, {
+      type: 'schedule_task',
+      task_type: 'watch',
+      prompt: args.what,
+      schedule_type: args.schedule_type,
+      schedule_value: args.schedule_value,
+      context_mode: 'isolated',
+      expires_at: args.expires_at,
+      targetJid: chatJid,
+      createdBy: groupFolder,
+      timestamp: new Date().toISOString(),
+    });
+    return textResult(`Watch requested (${filename}): ${args.schedule_type} ${args.schedule_value}${args.expires_at ? `, until ${args.expires_at}` : ''}. Use list_tasks to see it; cancel_task to stop it early. (The host rejects watches that run more often than every 15 min or exceed 8 per chat.)`);
   },
 );
 
@@ -226,9 +419,11 @@ server.registerTool(
 
       const allTasks = JSON.parse(fs.readFileSync(tasksFile, 'utf-8'));
 
+      // The host snapshot is already filtered per group; keep a defensive
+      // filter on the field it actually writes (groupFolder).
       const tasks = isAdmin
         ? allTasks
-        : allTasks.filter((t: { createdBy: string }) => t.createdBy === groupFolder);
+        : allTasks.filter((t: { groupFolder?: string }) => t.groupFolder === groupFolder);
 
       if (tasks.length === 0) {
         return { content: [{ type: 'text' as const, text: 'No scheduled tasks found.' }] };
@@ -236,8 +431,8 @@ server.registerTool(
 
       const formatted = tasks
         .map(
-          (t: { id: string; prompt: string; schedule_type: string; schedule_value: string; status: string; next_run: string }) =>
-            `- [${t.id}] ${t.prompt.slice(0, 50)}... (${t.schedule_type}: ${t.schedule_value}) - ${t.status}, next: ${t.next_run || 'N/A'}`,
+          (t: { id: string; prompt: string; schedule_type: string; schedule_value: string; status: string; next_run: string; task_type?: string; expires_at?: string | null }) =>
+            `- [${t.id}]${t.task_type === 'watch' ? ' (watch)' : ''} ${t.prompt.slice(0, 80)}${t.prompt.length > 80 ? '...' : ''} (${t.schedule_type}: ${t.schedule_value}) - ${t.status}, next: ${t.next_run || 'N/A'}${t.expires_at ? `, expires: ${t.expires_at}` : ''}`,
         )
         .join('\n');
 

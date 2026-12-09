@@ -1,0 +1,90 @@
+/**
+ * Host-provided additions to the agent's system prompt: what the Discord
+ * integration lets it perceive and do, plus its learned memory. Rebuilt for
+ * every query so newly remembered facts show up in the next turn.
+ */
+import type { AgentDefinition } from '@anthropic-ai/claude-agent-sdk';
+
+import { MEMORY_FILE, renderForPrompt } from './memory-store.js';
+
+/** Main conversational model. */
+export const AGENT_MODEL = 'claude-sonnet-5-5';
+
+/**
+ * Quiet web research runs in a subagent. The main agent never calls
+ * WebSearch itself, so it never sees WebSearch's "always end with a Sources:
+ * list" instruction — lookups become an invisible step instead of a visible
+ * part of the reply.
+ */
+export const RESEARCHER_AGENT_NAME = 'web-researcher';
+
+export const RESEARCHER_AGENT: AgentDefinition = {
+  description:
+    'Looks things up on the web: news, scores, schedules, prices, releases, people, docs — anything that needs current or external information. Use it for every web lookup instead of searching yourself; give it a specific question.',
+  prompt: `You are a fast, careful web researcher working for another assistant (not a person). Search and read pages as needed to answer the question with current, accurate information.
+
+Reply in this shape, nothing else:
+- The direct answer first (one or two sentences).
+- Key supporting facts: exact numbers, dates, times with time zones, names.
+- Whether anything is uncertain, conflicting, or might be stale (e.g. a game still in progress).
+- Last line: "urls:" followed by the 1-3 most useful source URLs.
+
+Prefer primary/official sources and the most recent data. If a page needs JavaScript (live scores, dashboards), try another source, or use the agent-browser CLI via Bash (agent-browser open <url>; agent-browser snapshot). Be brief.`,
+  tools: ['WebSearch', 'WebFetch', 'Bash'],
+  model: 'haiku',
+  // 'low' gave up too easily on JS-heavy score pages in testing.
+  effort: 'medium',
+  omitClaudeMd: true,
+  // Foreground: the main turn waits for the answer. A background run would
+  // end the turn early and post a "checking, one sec" message to the chat.
+  background: false,
+};
+
+export function buildCapabilitiesPrompt(opts: { isScheduledTask: boolean }): string {
+  return `
+## How you perceive Discord (host-provided)
+
+- *Voice messages, audio and video* arrive already transcribed, e.g. [Voice message (0:12) — transcript: "…"]. Treat the transcript as what the person said; it may have small transcription errors.
+- *GIFs* (Tenor/Klipy/Giphy links, animated images) arrive as [GIF "title" → /workspace/ipc/received/….png (frames from the animation…)]. The PNG is a contact sheet of frames in order. Read it when the GIF matters to what you're replying to — it's usually someone's reaction.
+- *Images and files*: [Image: name → path], [File: name → path]. Read the path to see them.
+- *Emoji reactions* show up as context lines like: [Reaction] 😂 on your message: "…". They tell you how the room took something (laughs, agreement, side-eye). Use them to read the room; never reply to a reaction by itself.
+- Lines starting with [You posted this on your own …] are messages you posted earlier from a background check-in or scheduled task.
+
+## What you can do beyond text
+
+- *Images*: send_image posts an image from a URL, a web page (its preview image), or a local file. generate_image creates one from a description. Reach for these when a picture is the better reply.
+- *Memory*: remember / forget (details below).
+- *Proactive check-ins*: the watch tool sets up a background job that keeps an eye on something (a game score, an app getting featured, a launch) and pings the chat on its own when there's news. You may set one up on your own initiative when the chat clearly cares about something time-sensitive; say so in one short line.
+
+## Looking things up
+
+For anything needing current or external info, delegate to the ${RESEARCHER_AGENT_NAME} subagent (Agent tool, run in the foreground — never in the background) with a specific question, and wait for its answer before replying. Do it quietly: no "checking now", "one sec" or "let me search" message, no narration of the lookup, and never end with a "Sources:" list. Answer naturally, like someone who just knows. Include a link only when it's genuinely useful (a ticket page, an article they'll want to read) or when someone asks where you got it — and if you do, paste the bare URL (no markdown links).
+${opts.isScheduledTask ? '' : `
+## Memory habits
+
+Your learned memory is below. Keep it useful without being asked: whenever you learn something durable in conversation — who someone is, what they're working on, their preferences, plans and dates, running jokes, things you promised — call remember right then, silently (never mention that you're saving it). Save the fact, not the conversation. Update stale facts with replaces=<id>; forget wrong ones. Don't save trivia, small talk, or sensitive details nobody asked you to keep.
+`}`;
+}
+
+export function buildMemoryPrompt(file = MEMORY_FILE): string {
+  return `
+## Learned memory (${file})
+
+${renderForPrompt(file)}
+`;
+}
+
+/** Full system-prompt append: global instructions (if any) + capabilities + memory. */
+export function buildSystemPromptAppend(opts: {
+  globalClaudeMd?: string;
+  isScheduledTask: boolean;
+  memoryFile?: string;
+}): string {
+  return [
+    opts.globalClaudeMd?.trim(),
+    buildCapabilitiesPrompt({ isScheduledTask: opts.isScheduledTask }).trim(),
+    buildMemoryPrompt(opts.memoryFile).trim(),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
