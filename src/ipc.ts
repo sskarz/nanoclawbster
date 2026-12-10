@@ -14,8 +14,10 @@ import { isValidGroupFolder, resolveGroupFolderPath } from './group-folder.js';
 import { formatOutbound } from './router.js';
 import { logger } from './logger.js';
 import { RegisteredGroup } from './types.js';
+import { parseLocalTimestamp } from './time.js';
 import { WATCH_MAX_ACTIVE_PER_GROUP } from './config.js';
 import { ProactiveRateLimiter, validateWatchSchedule } from './watch.js';
+import { HistorySearchParams, runHistorySearch } from './history-search.js';
 
 const watchRateLimiter = new ProactiveRateLimiter();
 
@@ -37,36 +39,7 @@ function writeRestartFlag(groupFolder: string): void {
   }
 }
 
-/**
- * Parse a naive local timestamp ("2026-02-01T15:30:00", no zone) as TIMEZONE
- * (PST/PDT) rather than the host's system timezone. Returns ISO UTC or null.
- */
-export function parseLocalTimestamp(value: string): string | null {
-  // Treat the value as UTC first, then shift by the TZ offset at that moment.
-  const sv = value.replace(/Z$/i, '');
-  const naiveUtc = new Date(sv + 'Z');
-  if (isNaN(naiveUtc.getTime())) return null;
-  try {
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone: TIMEZONE,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-    const parts = formatter.formatToParts(naiveUtc);
-    const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
-    const hour = p.hour === '24' ? '00' : p.hour;
-    const localFromUtc = new Date(`${p.year}-${p.month}-${p.day}T${hour}:${p.minute}:${p.second}Z`);
-    const offsetMs = naiveUtc.getTime() - localFromUtc.getTime();
-    return new Date(naiveUtc.getTime() + offsetMs).toISOString();
-  } catch {
-    return null;
-  }
-}
+export { parseLocalTimestamp } from './time.js';
 
 export interface IpcDeps {
   sendMessage: (jid: string, text: string, files?: string[]) => Promise<void>;
@@ -104,6 +77,20 @@ const pendingQuestions = new Map<string, PendingQuestion>();
  * a response file so the container's ask_user tool can unblock.
  * Returns true if the reply was consumed by a pending question.
  */
+/** Write a JSON response a container is polling for (responses/<id>.json). */
+export function writeIpcResponse(groupFolder: string, requestId: string, payload: object): void {
+  const responsesDir = path.join(DATA_DIR, 'ipc', groupFolder, 'responses');
+  const responseFile = path.join(responsesDir, `${requestId}.json`);
+  fs.mkdirSync(responsesDir, { recursive: true });
+  const tempPath = `${responseFile}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify({ ...payload, timestamp: new Date().toISOString() }));
+  fs.renameSync(tempPath, responseFile);
+  // chown so the container's node user (1000) can read and delete it
+  if (process.getuid?.() === 0) {
+    try { fs.chownSync(responseFile, 1000, 1000); } catch { /* best-effort */ }
+  }
+}
+
 export function tryAnswerPendingQuestion(chatJid: string, answer: string): boolean {
   const pending = pendingQuestions.get(chatJid);
   if (!pending) return false;
@@ -346,6 +333,9 @@ export async function processTaskIpc(
     // For schedule_task with task_type 'watch'
     task_type?: string;
     expires_at?: string;
+    // For search_history
+    requestId?: string;
+    search?: HistorySearchParams;
   },
   sourceGroup: string, // Verified identity from IPC directory
   isAdmin: boolean, // Verified from directory path
@@ -807,6 +797,33 @@ export async function processTaskIpc(
       break;
     }
 
+
+    case 'search_history': {
+      // Request/response: the container waits for responses/<requestId>.json.
+      if (!data.requestId || !/^[A-Za-z0-9_-]{1,80}$/.test(data.requestId)) {
+        logger.warn({ sourceGroup }, 'search_history without a valid requestId');
+        break;
+      }
+      const ownJid = Object.entries(registeredGroups).find(([, g]) => g.folder === sourceGroup)?.[0];
+      // Scope: a group searches its own chat. The admin group may name another
+      // registered chat via chatJid.
+      const targetJid =
+        isAdmin && data.chatJid && registeredGroups[data.chatJid] ? data.chatJid : ownJid;
+      let answer: string;
+      if (!targetJid) {
+        answer = 'This group has no registered chat to search.';
+      } else {
+        try {
+          answer = runHistorySearch(targetJid, data.search ?? {});
+        } catch (err) {
+          logger.error({ err, sourceGroup }, 'search_history failed');
+          answer = `Search failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+      writeIpcResponse(sourceGroup, data.requestId, { answer });
+      logger.info({ sourceGroup, targetJid, query: data.search?.query }, 'search_history answered');
+      break;
+    }
 
     default:
       logger.warn({ type: data.type }, 'Unknown IPC task type');

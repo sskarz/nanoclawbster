@@ -685,6 +685,23 @@ async function main(): Promise<void> {
     onChatMetadata: (chatJid: string, timestamp: string, name?: string, channel?: string, isGroup?: boolean) =>
       storeChatMetadata(chatJid, timestamp, name, channel, isGroup),
     registeredGroups: () => registeredGroups,
+    // Keep the bot's own posts in the DB (is_bot_message=1: never fed back
+    // into prompts) so search_history can find what it said.
+    onOutgoing: (jid: string, messageId: string, text: string, fileCount: number) => {
+      if (!registeredGroups[jid]) return;
+      const body = text.trim() || (fileCount > 0 ? `[posted ${fileCount} file(s)]` : '');
+      if (!body) return;
+      storeMessage({
+        id: messageId,
+        chat_jid: jid,
+        sender: 'bot',
+        sender_name: ASSISTANT_NAME,
+        content: fileCount > 0 && text.trim() ? `${text.trim()} [+${fileCount} file(s)]` : body,
+        timestamp: new Date().toISOString(),
+        is_from_me: true,
+        is_bot_message: true,
+      });
+    },
   };
 
   // Create and connect channels

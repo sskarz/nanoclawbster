@@ -12,7 +12,7 @@ import path from 'path';
 import https from 'https';
 import { CronExpressionParser } from 'cron-parser';
 
-import { copyLocalImage, fetchImage, generateImage } from './image-tools.js';
+import { copyLocalImage, fetchImage, renderHtmlImage } from './image-tools.js';
 import { addMemory, forgetMemory, MAX_ENTRIES } from './memory-store.js';
 
 const IPC_DIR = '/workspace/ipc';
@@ -178,25 +178,24 @@ The image (with its caption) is posted right away as its own message, and your f
 );
 
 server.registerTool(
-  'generate_image',
+  'render_image',
   {
-    description: `Create an image from a text description (AI image generation) and, by default, post it to the chat. Good for "draw me…", visual jokes, illustrating an idea, mockups.
+    description: `Make an image by designing it in HTML/CSS/SVG; the container's Chrome screenshots it and (by default) posts it to the chat. Text, numbers and layout come out exactly as written, so use it for: meme-style captions over a photo (put the photo's URL in an <img>), charts and diagrams (inline SVG or a CDN chart library), scoreboards, stat/quote cards, tier lists, schedules, simple illustrations and visual jokes.
 
-Write a vivid, specific prompt (subject, style, composition, lighting). Set send=false to look at the result first (Read the returned path) and then post it with send_image.
-Like send_image, the image and caption are their own message: don't follow up with "here it is" — wrap your final reply in <internal> tags if you have nothing to add.
-Don't try to recreate specific copyrighted characters or artwork (game/movie/anime characters, logos) — make an original take on the idea instead (e.g. "a stressed engineer in a hextech-style lab coat" rather than a named character).
-Note: the prompt is sent to a free third-party service (Pollinations, max ~1 image per 45 s, small watermark); don't put private information in it. Generation takes 5–60 seconds. For charts, diagrams or text-heavy graphics, rendering them yourself (Python/HTML + agent-browser screenshot) and using send_image gives more accurate results.`,
+Tips: give <body> the same size as width × height and lay things out with flexbox/grid; big bold text reads best in Discord; images and fonts can load from URLs. Set send=false to check the result first (Read the returned path), then post it with send_image.
+Draw original characters and designs. Don't try to recreate copyrighted characters, artwork or logos (game/movie/anime characters, brand mascots): make an original take on the idea instead.`,
     inputSchema: {
-      prompt: z.string().describe('Detailed description of the image to create'),
+      html: z.string().describe('Full HTML document or a fragment (CSS in <style>, SVG inline)'),
+      width: z.number().optional().describe('Viewport width in CSS pixels, 100-2400 (default 1080)'),
+      height: z.number().optional().describe('Viewport height in CSS pixels, 100-2400 (default 1080)'),
+      scale: z.number().optional().describe('Pixel density 1 or 2 (2 = sharper, bigger file; default 1)'),
       caption: z.string().optional().describe('Optional text sent with the image'),
-      width: z.number().optional().describe('Pixels, 256–1536 (default 1024)'),
-      height: z.number().optional().describe('Pixels, 256–1536 (default 1024)'),
       send: z.boolean().optional().describe('Post to the chat immediately (default true)'),
     },
   },
-  async (args: { prompt: string; caption?: string; width?: number; height?: number; send?: boolean }) => {
+  async (args: { html: string; width?: number; height?: number; scale?: number; caption?: string; send?: boolean }) => {
     try {
-      const file = await generateImage(args.prompt, ATTACHMENTS_DIR, { width: args.width, height: args.height });
+      const file = await renderHtmlImage(args.html, ATTACHMENTS_DIR, { width: args.width, height: args.height, scale: args.scale });
       const fullPath = path.join(ATTACHMENTS_DIR, file);
       if (args.send === false) {
         // Keep a copy outside attachments/ — the host deletes attachments after sending.
@@ -204,7 +203,7 @@ Note: the prompt is sent to a free third-party service (Pollinations, max ~1 ima
         fs.mkdirSync(keepDir, { recursive: true });
         const keepPath = path.join(keepDir, file);
         fs.renameSync(fullPath, keepPath);
-        return textResult(`Image generated at ${keepPath} (not posted). Read it to check, then send_image with that path to post it.`);
+        return textResult(`Rendered to ${keepPath} (not posted). Read it to check, then send_image with that path to post it.`);
       }
       writeIpcFile(MESSAGES_DIR, {
         type: 'message',
@@ -215,10 +214,61 @@ Note: the prompt is sent to a free third-party service (Pollinations, max ~1 ima
         files: [file],
         origin,
       });
-      return textResult('Image generated and posted to the chat.');
+      return textResult('Image rendered and posted to the chat. Don\'t follow up with "here it is" — wrap your final reply in <internal> tags if you have nothing to add.');
     } catch (err) {
-      return textResult(`Image generation failed: ${errMsg(err)}`, true);
+      return textResult(`Rendering failed: ${errMsg(err)}`, true);
     }
+  },
+);
+
+server.registerTool(
+  'search_history',
+  {
+    description: `Search this chat's full message history (everything since the bot joined, including what you said). Use it for "what did X say about Y", "when did we talk about Z", "what did we decide", or "what happened around 2pm yesterday", instead of guessing or grepping archives.
+
+Two ways to use it:
+• query: keyword search ranked by relevance (all words first, then any word). Try names, nicknames and distinctive words; if nothing comes back, try synonyms or a single key word.
+• around (or from/to) without a query: read the messages in a time window.
+Times are PST/PDT (America/Los_Angeles), e.g. "2026-12-09" or "2026-12-09T14:00". Results show [time] sender: text with a little surrounding context; ► marks the matches.`,
+    inputSchema: {
+      query: z.string().optional().describe('Words to search for (names, topics, distinctive words)'),
+      from: z.string().optional().describe('Only messages after this local date/time, e.g. "2026-12-01"'),
+      to: z.string().optional().describe('Only messages before this local date/time'),
+      around: z.string().optional().describe('Show messages around this local time, e.g. "2026-12-09T14:00"'),
+      window_minutes: z.number().optional().describe('With around: minutes on each side (default 30)'),
+      sender: z.string().optional().describe('Only messages from this person (display name or Discord ID)'),
+      order: z.enum(['relevance', 'recent']).optional().describe('relevance (default) or most recent first'),
+      limit: z.number().optional().describe('Max matches, 1-25 (default 10)'),
+      context: z.number().optional().describe('Messages of context around each match, 0-5 (default 2)'),
+      ...(isAdmin ? { chat_jid: z.string().optional().describe('(Admin) search another registered chat by JID') } : {}),
+    },
+  },
+  async (args: Record<string, unknown>) => {
+    const requestId = `search-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const responseFile = path.join(RESPONSES_DIR, `${requestId}.json`);
+    const { chat_jid, ...search } = args;
+    writeIpcFile(TASKS_DIR, {
+      type: 'search_history',
+      requestId,
+      search,
+      chatJid: typeof chat_jid === 'string' ? chat_jid : undefined,
+      groupFolder,
+      timestamp: new Date().toISOString(),
+    });
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(responseFile)) {
+        try {
+          const data = JSON.parse(fs.readFileSync(responseFile, 'utf-8'));
+          fs.unlinkSync(responseFile);
+          return textResult(String(data.answer ?? 'No answer.'));
+        } catch {
+          /* partially written; retry */
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return textResult('History search timed out (the host did not answer within 20s).', true);
   },
 );
 

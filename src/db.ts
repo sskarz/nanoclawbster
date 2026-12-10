@@ -149,12 +149,52 @@ function createSchema(database: Database.Database): void {
   }
 }
 
+/**
+ * Full-text index over message content and sender names (SQLite FTS5, BM25
+ * ranking) for the search_history tool. External-content table kept in sync
+ * by triggers; built from existing rows the first time it is created.
+ * Requires PRAGMA recursive_triggers=ON so INSERT OR REPLACE (which deletes
+ * the old row) also fires the delete trigger.
+ */
+function ensureMessageSearchIndex(database: Database.Database): void {
+  const exists = database
+    .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'`)
+    .get();
+  database.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+      content, sender_name,
+      content = 'messages', content_rowid = 'rowid',
+      tokenize = 'porter unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+      INSERT INTO messages_fts(rowid, content, sender_name) VALUES (new.rowid, new.content, new.sender_name);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, content, sender_name) VALUES ('delete', old.rowid, old.content, old.sender_name);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, content, sender_name) VALUES ('delete', old.rowid, old.content, old.sender_name);
+      INSERT INTO messages_fts(rowid, content, sender_name) VALUES (new.rowid, new.content, new.sender_name);
+    END;
+  `);
+  if (!exists) {
+    database.exec(`INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')`);
+    logger.info('Built full-text index for message history search');
+  }
+}
+
+function openDatabase(database: Database.Database): void {
+  database.pragma('recursive_triggers = ON');
+  createSchema(database);
+  ensureMessageSearchIndex(database);
+}
+
 export function initDatabase(): void {
   const dbPath = path.join(STORE_DIR, 'messages.db');
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   db = new Database(dbPath);
-  createSchema(db);
+  openDatabase(db);
 
   // Migrate from JSON files if they exist
   migrateJsonState();
@@ -163,7 +203,7 @@ export function initDatabase(): void {
 /** @internal - for tests only. Creates a fresh in-memory database. */
 export function _initTestDatabase(): void {
   db = new Database(':memory:');
-  createSchema(db);
+  openDatabase(db);
 }
 
 /**
@@ -710,4 +750,86 @@ function migrateJsonState(): void {
       }
     }
   }
+}
+
+// --- History search (search_history tool) ---
+
+export interface HistoryRow {
+  rowid: number;
+  id: string;
+  chat_jid: string;
+  sender: string;
+  sender_name: string;
+  content: string;
+  timestamp: string;
+  is_bot_message: number;
+}
+
+const HISTORY_COLS = `m.rowid AS rowid, m.id, m.chat_jid, m.sender, m.sender_name, m.content, m.timestamp, m.is_bot_message`;
+// Real conversation only: no webhook/system rows, no reaction events.
+const HISTORY_FILTER = `m.sender NOT LIKE 'system:%' AND m.is_context_only = 0 AND m.content IS NOT NULL AND m.content != ''`;
+
+/** Full-text search within one chat. `match` is an FTS5 MATCH expression. */
+export function searchMessageHistory(opts: {
+  chatJid: string;
+  match: string;
+  fromIso?: string;
+  toIso?: string;
+  senderLike?: string;
+  order: 'relevance' | 'recent';
+  limit: number;
+}): HistoryRow[] {
+  const where = [`messages_fts MATCH ?`, `m.chat_jid = ?`, HISTORY_FILTER];
+  const params: unknown[] = [opts.match, opts.chatJid];
+  if (opts.fromIso) { where.push(`m.timestamp >= ?`); params.push(opts.fromIso); }
+  if (opts.toIso) { where.push(`m.timestamp <= ?`); params.push(opts.toIso); }
+  if (opts.senderLike) {
+    where.push(`(m.sender_name LIKE ? ESCAPE '\\' OR m.sender = ?)`);
+    params.push(`%${opts.senderLike.replace(/[\\%_]/g, (c) => '\\' + c)}%`, opts.senderLike);
+  }
+  const order = opts.order === 'recent' ? `m.timestamp DESC` : `bm25(messages_fts) ASC, m.timestamp DESC`;
+  params.push(opts.limit);
+  return db
+    .prepare(
+      `SELECT ${HISTORY_COLS} FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+       WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ?`,
+    )
+    .all(...params) as HistoryRow[];
+}
+
+/** Messages in a time window (no text query), oldest first. */
+export function getMessageHistoryRange(opts: {
+  chatJid: string;
+  fromIso: string;
+  toIso: string;
+  senderLike?: string;
+  limit: number;
+}): HistoryRow[] {
+  const where = [`m.chat_jid = ?`, `m.timestamp >= ?`, `m.timestamp <= ?`, HISTORY_FILTER];
+  const params: unknown[] = [opts.chatJid, opts.fromIso, opts.toIso];
+  if (opts.senderLike) {
+    where.push(`(m.sender_name LIKE ? ESCAPE '\\' OR m.sender = ?)`);
+    params.push(`%${opts.senderLike.replace(/[\\%_]/g, (c) => '\\' + c)}%`, opts.senderLike);
+  }
+  params.push(opts.limit);
+  return db
+    .prepare(`SELECT ${HISTORY_COLS} FROM messages m WHERE ${where.join(' AND ')} ORDER BY m.timestamp ASC LIMIT ?`)
+    .all(...params) as HistoryRow[];
+}
+
+/** `before` messages before and `after` messages after a timestamp in a chat. */
+export function getMessageHistoryAround(chatJid: string, timestamp: string, before: number, after: number): HistoryRow[] {
+  const prev = db
+    .prepare(
+      `SELECT ${HISTORY_COLS} FROM messages m WHERE m.chat_jid = ? AND m.timestamp < ? AND ${HISTORY_FILTER}
+       ORDER BY m.timestamp DESC LIMIT ?`,
+    )
+    .all(chatJid, timestamp, before) as HistoryRow[];
+  const next = db
+    .prepare(
+      `SELECT ${HISTORY_COLS} FROM messages m WHERE m.chat_jid = ? AND m.timestamp > ? AND ${HISTORY_FILTER}
+       ORDER BY m.timestamp ASC LIMIT ?`,
+    )
+    .all(chatJid, timestamp, after) as HistoryRow[];
+  return [...prev.reverse(), ...next];
 }

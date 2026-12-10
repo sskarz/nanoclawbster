@@ -40,6 +40,8 @@ export interface DiscordChannelOpts {
   onMessage: OnInboundMessage;
   onChatMetadata: OnChatMetadata;
   registeredGroups: () => Record<string, RegisteredGroup>;
+  /** Called after the bot posts a message (for searchable history). */
+  onOutgoing?: (jid: string, messageId: string, text: string, fileCount: number) => void;
 }
 
 const CONTAINER_RECEIVED_DIR = '/workspace/ipc/received';
@@ -506,10 +508,11 @@ export class DiscordChannel implements Channel {
       // discord.js accepts both absolute file paths and URLs in the files array
       const allFiles = [...(files ?? []), ...imageUrls];
 
+      let firstSent: { id: string } | undefined;
       if (allFiles.length > 0) {
         // Send first chunk with all attachments
         const firstChunk = cleanText.slice(0, MAX_LENGTH) || undefined;
-        await textChannel.send({ content: firstChunk, files: allFiles });
+        firstSent = await textChannel.send({ content: firstChunk, files: allFiles });
         // Send any remaining text as plain follow-up messages
         for (let i = MAX_LENGTH; i < cleanText.length; i += MAX_LENGTH) {
           await textChannel.send(cleanText.slice(i, i + MAX_LENGTH));
@@ -517,12 +520,18 @@ export class DiscordChannel implements Channel {
       } else {
         // Text-only path
         if (cleanText.length <= MAX_LENGTH) {
-          await textChannel.send(cleanText);
+          firstSent = await textChannel.send(cleanText);
         } else {
           for (let i = 0; i < cleanText.length; i += MAX_LENGTH) {
-            await textChannel.send(cleanText.slice(i, i + MAX_LENGTH));
+            const sent = await textChannel.send(cleanText.slice(i, i + MAX_LENGTH));
+            firstSent ??= sent;
           }
         }
+      }
+      try {
+        this.opts.onOutgoing?.(jid, firstSent?.id ?? `out-${Date.now()}`, text, files?.length ?? 0);
+      } catch (err) {
+        logger.warn({ jid, err }, 'Failed to record outgoing message');
       }
       logger.info({ jid, length: text.length, images: imageUrls.length, attachments: files?.length ?? 0 }, 'Discord message sent');
     } catch (err) {

@@ -1,20 +1,20 @@
 /**
- * Image helpers for the send_image / generate_image MCP tools.
+ * Image helpers for the send_image / render_image MCP tools.
  *
  * - fetchImage: download an image from a direct URL, or from a web page by
  *   following its og:image / twitter:image tag (so "pull the image from this
  *   article" works with a normal page link).
- * - generateImage: text-to-image via Pollinations (free, no API key). The
- *   prompt is sent to a third-party service — callers are told so in the tool
- *   description.
+ * - renderHtmlImage: screenshot an HTML/CSS/SVG design with the container's
+ *   headless Chrome — exact text, charts, memes, cards; free and offline.
  */
+import { execFile } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // Discord's default upload cap
 const FETCH_TIMEOUT_MS = 20_000;
-const GENERATE_TIMEOUT_MS = 120_000;
-const GENERATE_RETRIES = 2;
+const RENDER_TIMEOUT_MS = 45_000;
 const UA = 'Mozilla/5.0 (compatible; NanoClawbster/1.0; +https://github.com/sskarz/nanoclawbster)';
 
 export function sniffImageType(buf: Buffer): 'png' | 'jpg' | 'gif' | 'webp' | null {
@@ -105,54 +105,67 @@ export function copyLocalImage(srcPath: string, dir: string): string {
   return save(buf, ext, dir, uniqueBase('image'));
 }
 
-export function pollinationsUrl(prompt: string, width: number, height: number, seed: number): string {
-  const q = new URLSearchParams({
-    width: String(width),
-    height: String(height),
-    seed: String(seed),
-    nologo: 'true',
-    model: 'flux',
-  });
-  return `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?${q}`;
+export function chromePath(): string {
+  const candidates = [process.env.AGENT_BROWSER_EXECUTABLE_PATH, '/opt/chrome-for-testing/chrome', '/usr/bin/chromium'];
+  return candidates.find((p) => !!p && fs.existsSync(p)) ?? '/usr/bin/chromium';
 }
 
-/** Generate an image from a text prompt. Returns the file name in dir. */
-export async function generateImage(
-  prompt: string,
+/** Chrome flags for a one-shot screenshot (exported for tests). */
+export function renderArgs(opts: { htmlPath: string; outPath: string; profileDir: string; width: number; height: number; scale: number }): string[] {
+  return [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--hide-scrollbars',
+    '--no-first-run',
+    '--mute-audio',
+    // Own throwaway profile: never touch the agent's persistent browser profile.
+    `--user-data-dir=${opts.profileDir}`,
+    `--window-size=${opts.width},${opts.height}`,
+    `--force-device-scale-factor=${opts.scale}`,
+    // Let web fonts / remote images / short animations settle before capture.
+    '--virtual-time-budget=5000',
+    `--screenshot=${opts.outPath}`,
+    `file://${opts.htmlPath}`,
+  ];
+}
+
+/**
+ * Render HTML to a PNG with headless Chrome. `html` may be a full document or
+ * a fragment. Returns the file name written into dir.
+ */
+export async function renderHtmlImage(
+  html: string,
   dir: string,
-  opts: { width?: number; height?: number; retryDelayMs?: number } = {},
+  opts: { width?: number; height?: number; scale?: number } = {},
 ): Promise<string> {
-  const retryDelayMs = opts.retryDelayMs ?? 4000;
-  const clamp = (n: number | undefined, d: number) => Math.min(1536, Math.max(256, Math.round(n ?? d)));
-  const width = clamp(opts.width, 1024);
-  const height = clamp(opts.height, 1024);
-  const seed = Math.floor(Math.random() * 1_000_000_000);
-  // The free service sheds load with 429/5xx; retry a couple of times.
-  let attempt = 0;
-  let result: { buf: Buffer; contentType: string };
-  for (;;) {
-    try {
-      result = await fetchBytes(pollinationsUrl(prompt, width, height, seed), GENERATE_TIMEOUT_MS);
-      break;
-    } catch (err) {
-      const msg = String(err);
-      // 429/5xx = overloaded; 402 FREE_LIMIT = anonymous tier allows one
-      // image per ~45 s per IP and says how long to wait.
-      const retryable = /HTTP (429|5\d\d)/.test(msg) || /HTTP 402.*FREE_LIMIT/.test(msg);
-      if (!retryable || attempt >= GENERATE_RETRIES) throw err;
-      attempt++;
-      const hinted = Number(msg.match(/[Rr]etry after (\d+)\s*s/)?.[1]);
-      const waitMs = Number.isFinite(hinted) && hinted > 0
-        ? Math.min(hinted * 1000 + 1000, 60_000)
-        : retryDelayMs * attempt;
-      await new Promise((r) => setTimeout(r, opts.retryDelayMs !== undefined ? Math.min(waitMs, opts.retryDelayMs) : waitMs));
-    }
+  const clamp = (n: number | undefined, d: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(n ?? d)));
+  const width = clamp(opts.width, 1080, 100, 2400);
+  const height = clamp(opts.height, 1080, 100, 2400);
+  const scale = clamp(opts.scale, 1, 1, 2);
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'render-'));
+  try {
+    const doc = /<html[\s>]/i.test(html)
+      ? html
+      : `<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0}</style></head><body>${html}</body></html>`;
+    const htmlPath = path.join(work, 'page.html');
+    const outPath = path.join(work, 'out.png');
+    fs.writeFileSync(htmlPath, doc);
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        chromePath(),
+        renderArgs({ htmlPath, outPath, profileDir: path.join(work, 'profile'), width, height, scale }),
+        { timeout: RENDER_TIMEOUT_MS },
+        (err, _stdout, stderr) => {
+          if (fs.existsSync(outPath)) resolve();
+          else reject(new Error(`Chrome could not render the page${err ? `: ${err.message}` : ''} ${String(stderr).slice(-300)}`));
+        },
+      );
+    });
+    const buf = fs.readFileSync(outPath);
+    if (sniffImageType(buf) !== 'png') throw new Error('Renderer produced no PNG');
+    return save(buf, 'png', dir, uniqueBase('rendered'));
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
   }
-  const { buf, contentType } = result;
-  const ext = sniffImageType(buf);
-  if (!ext) {
-    const hint = /json|text/i.test(contentType) ? `: ${buf.toString('utf-8').slice(0, 200)}` : '';
-    throw new Error(`Image service returned no image${hint}`);
-  }
-  return save(buf, ext, dir, uniqueBase('generated'));
 }

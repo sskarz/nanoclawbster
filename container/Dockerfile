@@ -25,12 +25,23 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Chromium path for agent-browser
-ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
-ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
-
 # Install agent-browser and claude-code globally
 RUN npm install -g agent-browser @anthropic-ai/claude-code
+
+# Current Chrome for Testing (Debian's chromium lags several releases behind).
+# Debian chromium stays installed: it brings the system libraries and is the
+# fallback if this download ever breaks (AGENT_BROWSER_EXECUTABLE_PATH below).
+RUN cd /tmp && agent-browser install \
+    && mv /root/.agent-browser/browsers/chrome-* /opt/chrome-for-testing \
+    && rm -rf /root/.agent-browser \
+    && /opt/chrome-for-testing/chrome --version
+
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/opt/chrome-for-testing/chrome
+ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/opt/chrome-for-testing/chrome
+# Persistent per-group browser profile (cookies, logins) lives in the group
+# folder; the HTTP cache stays out of it so it doesn't grow without bound.
+ENV AGENT_BROWSER_PROFILE=/workspace/group/.browser-profile
+ENV AGENT_BROWSER_ARGS=--disk-cache-dir=/tmp/chrome-cache
 
 # Create app directory
 WORKDIR /app
