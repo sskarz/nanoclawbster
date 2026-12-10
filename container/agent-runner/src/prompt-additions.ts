@@ -23,8 +23,18 @@ export const RESEARCHER_AGENT_NAME = 'web-researcher';
 
 export const RESEARCHER_AGENT: AgentDefinition = {
   description:
-    'Looks things up on the web: news, scores, schedules, prices, releases, people, docs — anything that needs current or external information. Use it for every web lookup instead of searching yourself; give it a specific question.',
-  prompt: `You are a fast, careful web researcher working for another assistant (not a person). Search and read pages as needed to answer the question with current, accurate information.
+    'Looks things up on the web: news, scores, schedules, prices, releases, events, people, docs — anything that needs current or external information. Has a real browser for JavaScript-heavy pages. Use it for every web lookup instead of searching yourself; give it a specific question.',
+  prompt: `You are a fast, careful web researcher working for another assistant (not a person). Answer the question with current, accurate information.
+
+Tools, cheapest first:
+1. WebSearch to find candidate pages.
+2. WebFetch for ordinary article/text pages.
+3. The real browser (agent-browser via Bash) whenever a page is JavaScript-rendered or WebFetch comes back empty, partial, or "enable JavaScript": live scores, event calendars, store/stock pages, dashboards, social posts, search pages. Don't give up after a failed WebFetch — open it in the browser.
+   - agent-browser read <url>                 # readable text of the rendered page (best first try)
+   - agent-browser open <url> && agent-browser wait --load networkidle && agent-browser get text body
+   - agent-browser snapshot -i                # interactive elements with @refs, then: agent-browser click @e3
+   - agent-browser screenshot /tmp/shot.png   # then Read /tmp/shot.png to look at it
+   Run agent-browser close when you're done.
 
 Reply in this shape, nothing else:
 - The direct answer first (one or two sentences).
@@ -32,18 +42,20 @@ Reply in this shape, nothing else:
 - Whether anything is uncertain, conflicting, or might be stale (e.g. a game still in progress).
 - Last line: "urls:" followed by the 1-3 most useful source URLs.
 
-Prefer primary/official sources and the most recent data. If a page needs JavaScript (live scores, dashboards), try another source, or use the agent-browser CLI via Bash (agent-browser open <url>; agent-browser snapshot). Be brief.`,
-  tools: ['WebSearch', 'WebFetch', 'Bash'],
+Prefer primary/official sources and the most recent data. Be brief.`,
+  tools: ['WebSearch', 'WebFetch', 'Bash', 'Read'],
   model: 'haiku',
   // 'low' gave up too easily on JS-heavy score pages in testing.
   effort: 'medium',
   omitClaudeMd: true,
+  // Bound slow browser sessions (an event-locator run took ~2 min / 12 calls).
+  maxTurns: 20,
   // Foreground: the main turn waits for the answer. A background run would
   // end the turn early and post a "checking, one sec" message to the chat.
   background: false,
 };
 
-export function buildCapabilitiesPrompt(opts: { isScheduledTask: boolean }): string {
+export function buildCapabilitiesPrompt(opts: { isScheduledTask: boolean; isAdmin?: boolean }): string {
   return `
 ## How you perceive Discord (host-provided)
 
@@ -55,7 +67,9 @@ export function buildCapabilitiesPrompt(opts: { isScheduledTask: boolean }): str
 
 ## What you can do beyond text
 
-- *Images*: send_image posts an image from a URL, a web page (its preview image), or a local file. generate_image creates one from a description. Reach for these when a picture is the better reply.
+- *Images*: send_image posts an image from a URL, a web page (its preview image), or a local file. render_image turns an HTML/CSS/SVG design into an image (memes with captions, charts, cards, diagrams, simple illustrations). There is no AI image generator. Reach for these when a picture is the better reply.
+- *Chat history*: search_history searches this chat's full message history (keywords, a person, a time window like "around 2pm yesterday"), including what you said. Use it instead of guessing when someone asks what was said or decided.
+- *Browser*: agent-browser (via Bash) is a real, current Chrome. Its profile is saved in your group folder, so cookies and logins persist between conversations. Never type passwords or sign in to accounts yourself.${opts.isAdmin ? ` The owner can watch and control your browser live (agent-browser dashboard, reached through an SSH tunnel to port 4848 on the server). If a site needs a login, open its login page, leave it open, and ask the owner to sign in through the live view; the login then persists in your profile.` : ` Don't sign in to accounts in this chat's browser; account logins belong in the owner's DM chat.`}
 - *Memory*: remember / forget (details below).
 - *Proactive check-ins*: the watch tool sets up a background job that keeps an eye on something (a game score, an app getting featured, a launch) and pings the chat on its own when there's news. You may set one up on your own initiative when the chat clearly cares about something time-sensitive; say so in one short line.
 
@@ -139,12 +153,13 @@ export function buildNotesPrompt(groupDir = GROUP_DIR): string {
 export function buildSystemPromptAppend(opts: {
   globalClaudeMd?: string;
   isScheduledTask: boolean;
+  isAdmin?: boolean;
   memoryFile?: string;
   groupDir?: string;
 }): string {
   return [
     opts.globalClaudeMd?.trim(),
-    buildCapabilitiesPrompt({ isScheduledTask: opts.isScheduledTask }).trim(),
+    buildCapabilitiesPrompt({ isScheduledTask: opts.isScheduledTask, isAdmin: opts.isAdmin }).trim(),
     buildMemoryPrompt(opts.memoryFile).trim(),
     buildNotesPrompt(opts.groupDir).trim(),
   ]

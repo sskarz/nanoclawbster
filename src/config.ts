@@ -143,3 +143,7 @@ export const WATCH_MAX_MESSAGES_PER_DAY = parseInt(
   process.env.WATCH_MAX_MESSAGES_PER_DAY || '8',
   10,
 );
+
+// Live browser view for the admin chat's agent container: published on the
+// host's loopback only (open it through an SSH tunnel). 0 disables.
+export const BROWSER_LIVE_VIEW_PORT = parseInt(process.env.BROWSER_LIVE_VIEW_PORT || '4848', 10) || 0;

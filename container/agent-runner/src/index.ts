@@ -25,6 +25,7 @@ import {
   RESEARCHER_AGENT,
   RESEARCHER_AGENT_NAME,
 } from './prompt-additions.js';
+import { clearStaleProfileLocks, startLiveView } from './live-view.js';
 import {
   API_ERROR_REPLY,
   recoverFromRefusal,
@@ -479,6 +480,7 @@ async function runQuery(
   const systemPromptAppend = buildSystemPromptAppend({
     globalClaudeMd,
     isScheduledTask: !!containerInput.isScheduledTask,
+    isAdmin: containerInput.isAdmin,
   });
 
   for await (const message of query({
@@ -620,6 +622,12 @@ async function main(): Promise<void> {
 
   // Clean up stale _close sentinel from previous container runs
   try { fs.unlinkSync(IPC_INPUT_CLOSE_SENTINEL); } catch { /* ignore */ }
+
+  // Persistent browser profile: drop lock files a killed container left behind.
+  const clearedLocks = clearStaleProfileLocks(process.env.AGENT_BROWSER_PROFILE);
+  if (clearedLocks.length) log(`Cleared stale browser profile locks: ${clearedLocks.join(', ')}`);
+  // Live browser view (host publishes it on its loopback for the admin chat).
+  if (process.env.NANOCLAWBSTER_LIVE_VIEW === '1') startLiveView(log);
 
   // Build initial prompt (drain any pending IPC messages too)
   let prompt = containerInput.prompt;

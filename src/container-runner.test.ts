@@ -8,6 +8,7 @@ const OUTPUT_END_MARKER = '---NANOCLAWBSTER_OUTPUT_END---';
 
 // Mock config
 vi.mock('./config.js', () => ({
+  BROWSER_LIVE_VIEW_PORT: 0,
   CONTAINER_IMAGE: 'nanoclawbster-agent:latest',
   CONTAINER_MAX_OUTPUT_SIZE: 10485760,
   CONTAINER_TIMEOUT: 1800000, // 30min
@@ -82,7 +83,7 @@ vi.mock('child_process', async () => {
   };
 });
 
-import { runContainerAgent, ContainerOutput } from './container-runner.js';
+import { buildContainerArgs, isLoopbackPortFree, runContainerAgent, ContainerOutput } from './container-runner.js';
 import type { RegisteredGroup } from './types.js';
 
 const testGroup: RegisteredGroup = {
@@ -228,5 +229,33 @@ describe('container-runner timeout behavior', () => {
     fakeProc.emit('close', 0);
     await vi.advanceTimersByTimeAsync(10);
     expect((await resultPromise).newSessionId).toBe('fresh-2');
+  });
+});
+
+describe('live browser view args', () => {
+  const mounts = [{ hostPath: '/h/group', containerPath: '/workspace/group', readonly: false }];
+
+  it('publishes the live view on the host loopback only, when asked', () => {
+    const args = buildContainerArgs(mounts, 'c1', { liveViewPort: 4848 });
+    const i = args.indexOf('-p');
+    expect(args[i + 1]).toBe('127.0.0.1:4848:4849');
+    expect(args).toContain('NANOCLAWBSTER_LIVE_VIEW=1');
+  });
+
+  it('publishes nothing by default', () => {
+    const args = buildContainerArgs(mounts, 'c2');
+    expect(args).not.toContain('-p');
+    expect(args.join(' ')).not.toContain('NANOCLAWBSTER_LIVE_VIEW');
+  });
+
+  it('detects a busy loopback port', async () => {
+    vi.useRealTimers();
+    const net = await import('net');
+    const srv = net.createServer();
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as { port: number }).port;
+    expect(await isLoopbackPortFree(port)).toBe(false);
+    await new Promise<void>((r) => srv.close(() => r()));
+    expect(await isLoopbackPortFree(port)).toBe(true);
   });
 });

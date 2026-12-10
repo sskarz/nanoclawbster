@@ -6,7 +6,10 @@ import { ChildProcess, exec, execSync, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
+import net from 'net';
+
 import {
+  BROWSER_LIVE_VIEW_PORT,
   CONTAINER_IMAGE,
   CONTAINER_MAX_OUTPUT_SIZE,
   CONTAINER_TIMEOUT,
@@ -292,8 +295,31 @@ function readSecrets(): Record<string, string> {
   return readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'COMPOSIO_API_KEY', 'COMPOSIO_WEBHOOK_URL']);
 }
 
-function buildContainerArgs(mounts: VolumeMount[], containerName: string): string[] {
+/** Container port the agent runner forwards the browser dashboard to. */
+const LIVE_VIEW_CONTAINER_PORT = 4849;
+
+/** True if nothing is listening on 127.0.0.1:port. */
+export function isLoopbackPortFree(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(false));
+    srv.once('listening', () => srv.close(() => resolve(true)));
+    srv.listen(port, '127.0.0.1');
+  });
+}
+
+export function buildContainerArgs(
+  mounts: VolumeMount[],
+  containerName: string,
+  opts: { liveViewPort?: number } = {},
+): string[] {
   const args: string[] = ['run', '-i', '--rm', '--name', containerName];
+
+  if (opts.liveViewPort) {
+    // Loopback only: never reachable from the internet directly.
+    args.push('-p', `127.0.0.1:${opts.liveViewPort}:${LIVE_VIEW_CONTAINER_PORT}`);
+    args.push('-e', 'NANOCLAWBSTER_LIVE_VIEW=1');
+  }
 
   // Pass host timezone so container's local time matches the user's
   args.push('-e', `TZ=${TIMEZONE}`);
@@ -335,7 +361,14 @@ export async function runContainerAgent(
   const mounts = buildVolumeMounts(group, input.isAdmin);
   const safeName = group.folder.replace(/[^a-zA-Z0-9-]/g, '-');
   const containerName = `nanoclawbster-${safeName}-${Date.now()}`;
-  const containerArgs = buildContainerArgs(mounts, containerName);
+  // Live browser view: admin chat's interactive container only (that's where
+  // the owner signs in to sites for the bot), and only if the port is free.
+  let liveViewPort: number | undefined;
+  if (BROWSER_LIVE_VIEW_PORT && input.isAdmin && !input.isScheduledTask) {
+    if (await isLoopbackPortFree(BROWSER_LIVE_VIEW_PORT)) liveViewPort = BROWSER_LIVE_VIEW_PORT;
+    else logger.warn({ port: BROWSER_LIVE_VIEW_PORT }, 'Live view port busy; starting without live view');
+  }
+  const containerArgs = buildContainerArgs(mounts, containerName, { liveViewPort });
 
   logger.debug(
     {

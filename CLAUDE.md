@@ -24,7 +24,9 @@ Single Node.js process that connects to Discord, routes messages to Claude Agent
 | `scripts/media_tools.py` | Python helper (faster-whisper + Pillow) run from the media venv |
 | `container/agent-runner/src/prompt-additions.ts` | Model choice, web-researcher subagent, Discord capabilities + memory in the system prompt |
 | `container/agent-runner/src/memory-store.ts` | Learned memory file (`groups/{name}/learned-memory.md`) |
-| `container/agent-runner/src/image-tools.ts` | `send_image` / `generate_image` helpers |
+| `container/agent-runner/src/image-tools.ts` | `send_image` / `render_image` helpers |
+| `container/agent-runner/src/live-view.ts` | Browser live view (dashboard forwarder) + profile lock cleanup |
+| `src/history-search.ts` | `search_history`: FTS5 keyword search / time windows over the message DB |
 | `groups/{name}/CLAUDE.md` | Per-group memory (isolated) |
 | `container/skills/agent-browser.md` | Browser automation tool (available to all agents via Bash) |
 
@@ -71,7 +73,10 @@ systemctl --user restart nanoclawbster
 - **Reactions**: stored as context-only messages (`messages.is_context_only = 1`). Context-only rows ride along in prompts but never wake the agent, count as a trigger, or answer `ask_user`.
 - **Quiet search**: `WebSearch` is denied on the main thread by a PreToolUse hook and only used inside the `web-researcher` subagent (Haiku, foreground), so replies don't end with a "Sources:" list.
 - **Proactive memory**: `remember` / `forget` tools write `learned-memory.md`, which is injected into the system prompt on every query.
-- **Images**: `send_image` (URL, page og:image, or local file) and `generate_image` (Pollinations free tier: ~1 image / 45 s per IP, watermark).
+- **Images**: `send_image` (URL, page og:image, or local file) and `render_image` (HTML/CSS/SVG screenshotted by the container's Chrome: exact text, charts, memes, cards). AI image generation was removed (the free Pollinations tier was too weak).
+- **Chat history search**: `search_history` → host IPC (`type: 'search_history'`, answered in `responses/`). SQLite FTS5 (`messages_fts`, BM25, porter stemming) over `messages`, scoped to the asking group's chat (admin may name another chat). The bot's own posts are stored as `is_bot_message = 1` rows (never fed back into prompts) so they are searchable too.
+- **Browser**: Chrome for Testing (`/opt/chrome-for-testing`, newer than Debian's chromium). Persistent profile per group at `groups/{name}/.browser-profile` (cache in /tmp). The `web-researcher` subagent uses agent-browser for JS-heavy pages (maxTurns 20).
+- **Browser live view** (admin chat only): its interactive container publishes agent-browser's dashboard on the host's `127.0.0.1:4848` (`BROWSER_LIVE_VIEW_PORT`, 0 disables). Open it with `ssh -L 4848:127.0.0.1:4848 root@<server>` then http://localhost:4848 — watch sessions live and click/type (e.g. sign in to a site; the login persists in the profile). Only exists while that chat's container is running.
 - **Watches**: the `watch` tool creates `task_type = 'watch'` tasks (isolated, ≥15 min interval, ≤8 active per chat, optional `expires_at`, ≤`WATCH_MAX_MESSAGES_PER_DAY` posts per chat). Posts from tasks/watches are recorded in chat history as context-only so the conversational session knows what it said.
 - Downloaded media in `data/ipc/{group}/received/` is pruned after 14 days.
 
@@ -103,7 +108,7 @@ Each registered group has an `is_admin` flag in the DB (`registered_groups.is_ad
 
 **All-agent tools** (available to every group):
 - `send_message`, `ask_user`, `schedule_task`, `list_tasks`, `pause_task`, `resume_task`, `cancel_task`
-- `send_image`, `generate_image`, `remember`, `forget`, `watch`
+- `send_image`, `render_image`, `search_history`, `remember`, `forget`, `watch`
 
 **How it works:**
 1. **Agent-side gating** (`container/agent-runner/src/ipc-mcp-stdio.ts`): Admin tools are only registered when `NANOCLAWBSTER_IS_ADMIN=1` env var is set. Non-admin agents never see them in the tool list.

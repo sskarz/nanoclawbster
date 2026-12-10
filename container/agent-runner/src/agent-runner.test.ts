@@ -12,8 +12,7 @@ import {
   copyLocalImage,
   fetchImage,
   findOgImage,
-  generateImage,
-  pollinationsUrl,
+  renderArgs,
   sniffImageType,
 } from './image-tools.js';
 import { addMemory, forgetMemory, MAX_ENTRIES, parseMemory, readEntries, renderForPrompt } from './memory-store.js';
@@ -165,69 +164,16 @@ describe('image tools', () => {
     expect(() => copyLocalImage(txt, dir)).toThrow(/not a PNG/);
   });
 
-  it('builds a pollinations URL with clamped size and generates an image', async () => {
-    expect(pollinationsUrl('a cat in a hat', 1024, 768, 7)).toBe(
-      'https://image.pollinations.ai/prompt/a%20cat%20in%20a%20hat?width=1024&height=768&seed=7&nologo=true&model=flux',
-    );
-    stubFetch({ 'https://image.pollinations.ai/': { body: PNG, type: 'image/png' } });
-    const name = await generateImage('a cat', dir, { width: 99999, height: 10 });
-    expect(name).toMatch(/^generated-.*\.png$/);
-    const calledUrl = (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
-    expect(calledUrl).toContain('width=1536');
-    expect(calledUrl).toContain('height=256');
-  });
-
-  it('retries generation on 503 and then succeeds', async () => {
-    let calls = 0;
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      calls++;
-      if (calls < 3) return { ok: false, status: 503, headers: new Headers(), text: async () => '' };
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'image/png' }),
-        arrayBuffer: async () => PNG.buffer.slice(PNG.byteOffset, PNG.byteOffset + PNG.byteLength),
-      };
-    }));
-    expect(await generateImage('a cat', dir, { retryDelayMs: 1 })).toMatch(/\.png$/);
-    expect(calls).toBe(3);
-  });
-
-  it('waits out the free-tier limit (402 FREE_LIMIT) and retries', async () => {
-    let calls = 0;
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      calls++;
-      if (calls === 1) {
-        return {
-          ok: false,
-          status: 402,
-          headers: new Headers(),
-          text: async () => '{"error":{"code":"FREE_LIMIT","message":"Free limit reached: 1 image every 45 seconds per IP. Retry after 8s"}}',
-        };
-      }
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers({ 'content-type': 'image/png' }),
-        arrayBuffer: async () => PNG.buffer.slice(PNG.byteOffset, PNG.byteOffset + PNG.byteLength),
-      };
-    }));
-    expect(await generateImage('a cat', dir, { retryDelayMs: 1 })).toMatch(/\.png$/);
-    expect(calls).toBe(2);
-  });
-
-  it('gives up after repeated 503s and does not retry 4xx', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, headers: new Headers(), text: async () => '' })));
-    await expect(generateImage('a cat', dir, { retryDelayMs: 1 })).rejects.toThrow(/503/);
-    expect((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(3);
-    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 400, headers: new Headers(), text: async () => 'bad' })));
-    await expect(generateImage('a cat', dir, { retryDelayMs: 1 })).rejects.toThrow(/400/);
-    expect((fetch as unknown as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(1);
-  });
-
-  it('surfaces generation service errors', async () => {
-    stubFetch({ 'https://image.pollinations.ai/': { body: '{"error":"rate limited"}', type: 'application/json' } });
-    await expect(generateImage('a cat', dir)).rejects.toThrow(/rate limited/);
+  it('renders with a throwaway profile and the requested viewport', () => {
+    const args = renderArgs({ htmlPath: '/tmp/r/page.html', outPath: '/tmp/r/out.png', profileDir: '/tmp/r/profile', width: 800, height: 600, scale: 2 });
+    expect(args).toContain('--headless=new');
+    expect(args).toContain('--user-data-dir=/tmp/r/profile');
+    expect(args).toContain('--window-size=800,600');
+    expect(args).toContain('--force-device-scale-factor=2');
+    expect(args).toContain('--screenshot=/tmp/r/out.png');
+    expect(args.at(-1)).toBe('file:///tmp/r/page.html');
+    // never the agent's persistent browser profile
+    expect(args.join(' ')).not.toContain('.browser-profile');
   });
 });
 
@@ -303,5 +249,52 @@ describe('notes index', () => {
   it('memory prompt points at the notes instead of implying total amnesia', () => {
     const out = buildSystemPromptAppend({ isScheduledTask: false, memoryFile: memFile, groupDir: dir });
     expect(out).toContain('This is only part of what you know');
+  });
+});
+
+describe('live view helpers', () => {
+  it('clears stale Chrome singleton locks (including dangling symlinks) and nothing else', async () => {
+    const { clearStaleProfileLocks } = await import('./live-view.js');
+    const profile = path.join(dir, '.browser-profile');
+    fs.mkdirSync(profile);
+    fs.symlinkSync('old-host-1234', path.join(profile, 'SingletonLock')); // dangling, as Chrome leaves it
+    fs.writeFileSync(path.join(profile, 'SingletonCookie'), '');
+    fs.writeFileSync(path.join(profile, 'Cookies'), 'keep me');
+    expect(clearStaleProfileLocks(profile).sort()).toEqual(['SingletonCookie', 'SingletonLock']);
+    expect(fs.existsSync(path.join(profile, 'Cookies'))).toBe(true);
+    expect(clearStaleProfileLocks(undefined)).toEqual([]);
+  });
+
+  it('forwards TCP traffic to the loopback target', async () => {
+    const net = await import('net');
+    const { startForwarder } = await import('./live-view.js');
+    const target = net.createServer((s) => s.end('dashboard-ok'));
+    await new Promise<void>((r) => target.listen(0, '127.0.0.1', () => r()));
+    const targetPort = (target.address() as { port: number }).port;
+    const fwd = startForwarder(0, targetPort, '127.0.0.1');
+    await new Promise<void>((r) => (fwd.listening ? r() : fwd.once('listening', () => r())));
+    const fwdPort = (fwd.address() as { port: number }).port;
+    const got = await new Promise<string>((resolve) => {
+      let data = '';
+      const c = net.connect(fwdPort, '127.0.0.1');
+      c.on('data', (d) => (data += d));
+      c.on('end', () => resolve(data));
+    });
+    expect(got).toBe('dashboard-ok');
+    fwd.close();
+    target.close();
+  });
+});
+
+describe('browser guidance by chat', () => {
+  it('only the admin chat is told about the live view and sign-ins', async () => {
+    const { buildCapabilitiesPrompt } = await import('./prompt-additions.js');
+    expect(buildCapabilitiesPrompt({ isScheduledTask: false, isAdmin: true })).toContain('live view');
+    const other = buildCapabilitiesPrompt({ isScheduledTask: false, isAdmin: false });
+    expect(other).not.toContain('live view');
+    expect(other).toContain("Don't sign in to accounts in this chat");
+    expect(other).toContain('render_image');
+    expect(other).toContain('search_history');
+    expect(other).not.toContain('generate_image');
   });
 });
